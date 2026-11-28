@@ -129,6 +129,7 @@ pub async fn serve(cfg_path: PathBuf, bind: String) -> anyhow::Result<()> {
         .route("/api/log", get(api_log))
         .route("/api/help", get(api_help))
         .route("/api/run", post(api_run))
+        .route("/api/replace", post(api_replace))
         .route("/api/history", get(api_history))
         .route("/api/undo", post(api_undo))
         .route("/api/services/test", post(api_services_test))
@@ -262,6 +263,7 @@ async fn run_scan(st: S) {
             };
             if auto && !essai {
                 run_ready(st.clone(), None, false).await;
+                run_replacements(st.clone()).await;
             }
         }
         Err(e) => {
@@ -321,9 +323,11 @@ async fn api_report(State(st): State<S>) -> R<Value> {
             Decision::Fait { vers } => ("fait", Some(vers.to_string_lossy().to_string()), String::new(), 0, 0, vec![]),
         };
         *compte.entry(kind).or_default() += 1;
+        let pairs = it.remplacement.as_ref().map(|r| r.paires.as_slice()).unwrap_or(&[]);
         if lignes.len() < MAX_LIGNES * 4 {
             lignes.push(json!({
                 "nom": it.nom, "decision": kind, "titre": titre, "vers": vers, "raison": raison,
+                "remplacables": pairs.len(), "remplaces_auto": pairs.iter().filter(|p| p.auto).count(),
                 "fichiers": nb, "octets": taille, "changements": changes.iter().map(|(a, b)| json!({"de": a, "vers": b})).collect::<Vec<_>>(),
             }));
         }
@@ -702,6 +706,113 @@ async fn api_run(State(st): State<S>, Json(req): Json<RunReq>) -> R<Value> {
     Ok(Json(json!({"demarre": true})))
 }
 
+#[derive(Deserialize)]
+struct ReplaceReq {
+    nom: String,
+}
+
+/// Remplacement demandé à la main, après comparaison à l'écran : toutes les versions proposées.
+async fn api_replace(State(st): State<S>, Json(req): Json<ReplaceReq>) -> R<Value> {
+    if st.cfg.read().await.essai {
+        return Err((StatusCode::FORBIDDEN, "Mode simulation actif : rien n'est écrit. Passez en mode Manuel ou Auto pour remplacer.".into()));
+    }
+    if !st.items.read().await.iter().any(|i| i.nom == req.nom && i.remplacement.is_some()) {
+        return Err(bad("rien à remplacer pour cet élément : relancez une analyse"));
+    }
+    tokio::spawn(async move { replace_one(&st, &req.nom, false).await });
+    Ok(Json(json!({"demarre": true})))
+}
+
+/// Mode Auto : remplace seul les versions sûrement meilleures.
+async fn run_replacements(st: S) {
+    let todo: Vec<String> = st
+        .items
+        .read()
+        .await
+        .iter()
+        .filter(|i| i.remplacement.as_ref().map_or(false, |r| r.paires.iter().any(|p| p.auto)))
+        .map(|i| i.nom.clone())
+        .collect();
+    for nom in todo {
+        if st.history.replacement_undone(&nom) || st.history.last_error_age(&nom).map_or(false, |age| age < 3600) {
+            continue;
+        }
+        replace_one(&st, &nom, true).await;
+    }
+}
+
+async fn replace_one(st: &S, nom: &str, auto: bool) {
+    if !st.busy.lock().unwrap().insert(nom.to_string()) {
+        return;
+    }
+    {
+        let _permit = st.gate.acquire().await;
+        replace_locked(st, nom, auto).await;
+    }
+    st.busy.lock().unwrap().remove(nom);
+}
+
+async fn replace_locked(st: &S, nom: &str, auto: bool) {
+    let cfg = st.cfg.read().await.clone();
+    if cfg.essai || (auto && !cfg.auto_range) {
+        return;
+    }
+    let Some(it) = st.items.read().await.iter().find(|i| i.nom == nom).cloned() else { return };
+    let Some(rep) = &it.remplacement else { return };
+    let Some(input) = cfg.inputs.iter().find(|i| i.path == it.entree).cloned() else { return };
+    let pairs: Vec<_> = rep.paires.iter().filter(|p| !auto || p.auto).cloned().collect();
+    if pairs.is_empty() {
+        return;
+    }
+    // Un autre élément a pu remplacer le même fichier entre-temps : la prochaine analyse fera le point.
+    if pairs.iter().flat_map(|p| &p.retraits).any(|x| !x.chemin.exists()) {
+        st.log("info", format!("« {nom} » : la version à remplacer a changé, on réanalysera"));
+        return;
+    }
+    let placements: Vec<_> = pairs.iter().flat_map(|p| p.placements.clone()).collect();
+    let retraits: Vec<_> = pairs.iter().flat_map(|p| p.retraits.clone()).collect();
+    let detail = pairs.iter().map(|p| format!("{} ({})", p.libelle, p.motif)).collect::<Vec<_>>().join(", ");
+    let titre = it.reconnu.as_ref().map(|r| r.titre.clone()).unwrap_or_else(|| it.release.title.clone());
+    let cat = rep.categorie;
+    let action = Action::from_str(&input.action);
+    let (src, ancre, vers, nom2, titre2, method, settle) = (it.source.clone(), rep.ancre.clone(), rep.vers.clone(), it.nom.clone(), titre.clone(), cfg.copy_method, input.settle_minutes);
+    let res = tokio::task::spawn_blocking(move || {
+        exec::execute_replace(&exec::ReplaceRequest { nom: &nom2, titre: &titre2, categorie: Some(cat), source: &src, ancre: &ancre, vers: &vers, placements: &placements, retraits: &retraits, action, method, settle_minutes: settle })
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r.map_err(|e| e.to_string()));
+    match res {
+        Ok(mut entry) => {
+            entry.motif = format!("{} : {detail}", if auto { "remplacé automatiquement" } else { "remplacé à la demande" });
+            st.log("info", format!("Remplacé : « {nom} » → {} ({detail}). Ancienne version gardée {} jours.", entry.vers.display(), exec::CORBEILLE_JOURS));
+            st.history.add(entry);
+            if let Some(slot) = st.items.write().await.iter_mut().find(|x| x.nom == it.nom) {
+                slot.decision = Decision::Fait { vers: rep.vers.clone() };
+                slot.remplacement = None;
+            }
+            let sec = Secrets::load(&cfg.data_dir);
+            // le dossier d'arrivée de la nouvelle version, et ceux où l'ancienne a disparu
+            let mut roots: Vec<PathBuf> = pairs.iter().flat_map(|p| p.retraits.iter().map(|x| x.racine.clone())).collect();
+            roots.extend(cfg.destinations.get(&cat).cloned());
+            roots.sort();
+            roots.dedup();
+            for root in roots {
+                for (ok, msg) in notify::refresh(&cfg, &sec, cat, &root).await {
+                    st.log(if ok { "info" } else { "erreur" }, msg);
+                }
+            }
+            if let Err(e) = notify::home_assistant(&cfg, &sec, "Média remplacé par une meilleure version", &titre).await {
+                st.log("erreur", format!("Home Assistant : {e}"));
+            }
+        }
+        Err(motif) => {
+            st.log("erreur", format!("Remplacement de « {nom} » impossible : {motif}"));
+            st.history.add(Entry { id: format!("e-{}", exec::unique_id()), t: now(), nom: it.nom.clone(), titre, categorie: Some(cat), action, vers: rep.vers.clone(), fichiers: vec![], dossiers_crees: vec![], taille_totale: 0, plan: false, remplaces: vec![], statut: "erreur".into(), motif });
+        }
+    }
+}
+
 /// Range les éléments « À ranger » (un seul si `only` est donné). Une copie à la fois.
 async fn run_ready(st: S, only: Option<String>, test: bool) {
     let todo: Vec<Item> = st
@@ -784,7 +895,7 @@ async fn run_one(st: &S, it: &Item, test: bool) {
         }
     }
     st.log("erreur", format!("Échec du rangement de « {} » : {last_err}", it.nom));
-    st.history.add(Entry { id: format!("e-{}", exec::unique_id()), t: now(), nom: it.nom.clone(), titre, categorie: cat, action: Action::from_str(&input.action), vers: vers.clone(), fichiers: vec![], dossiers_crees: vec![], taille_totale: 0, plan: false, statut: "erreur".into(), motif: last_err });
+    st.history.add(Entry { id: format!("e-{}", exec::unique_id()), t: now(), nom: it.nom.clone(), titre, categorie: cat, action: Action::from_str(&input.action), vers: vers.clone(), fichiers: vec![], dossiers_crees: vec![], taille_totale: 0, plan: false, remplaces: vec![], statut: "erreur".into(), motif: last_err });
 }
 
 async fn after_success(st: &S, cfg: &Config, it: &Item, cat: Option<Category>) {
@@ -1040,6 +1151,12 @@ async fn sweep_loop(st: S) {
             (r, c.essai)
         };
         if !essai {
+            let trash_roots = roots.clone();
+            if let Ok(n) = tokio::task::spawn_blocking(move || exec::purge_trash(&trash_roots, exec::CORBEILLE_JOURS * 86400)).await {
+                if n > 0 {
+                    st.log("info", format!("Corbeille : {n} ancienne(s) version(s) supprimée(s) après {} jours", exec::CORBEILLE_JOURS));
+                }
+            }
             if let Ok(n) = tokio::task::spawn_blocking(move || exec::sweep_staging(&roots, 1800)).await {
                 if n > 0 {
                     st.log("info", format!("{n} dossier(s) provisoire(s) abandonné(s) nettoyé(s)"));

@@ -2,7 +2,8 @@
 //! historique et annulation. Ce module n'est appelé que si le « mode essai à blanc » est désactivé.
 
 use crate::config::Category;
-use crate::plan::{check_settled, Renommage, Settle};
+use crate::plan::{check_settled, Placement, Renommage, Settle};
+use crate::replace::{size_of, Retrait};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -44,6 +45,17 @@ pub struct Fichier {
     pub methode: String,
 }
 
+/// Durée de conservation d'une version remplacée.
+pub const CORBEILLE_JOURS: u64 = 7;
+pub const CORBEILLE: &str = ".kesal-corbeille";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Remplace {
+    pub origine: PathBuf,
+    pub corbeille: PathBuf,
+    pub taille: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub id: String,
@@ -60,6 +72,9 @@ pub struct Entry {
     /// Rangement avec noms/dossiers calculés (nommage activé) : à l'annulation, on ne retire que les dossiers créés.
     #[serde(default)]
     pub plan: bool,
+    /// Versions remplacées, gardées quelques jours dans la corbeille.
+    #[serde(default)]
+    pub remplaces: Vec<Remplace>,
     /// « fait », « annule » ou « erreur »
     pub statut: String,
     pub motif: String,
@@ -336,6 +351,7 @@ pub fn execute(r: &Request) -> Result<Entry, ExecError> {
         dossiers_crees: created,
         taille_totale: total,
         plan: false,
+        remplaces: vec![],
         statut: "fait".into(),
         motif: String::new(),
     })
@@ -462,7 +478,187 @@ fn execute_plan(r: &Request) -> Result<Entry, ExecError> {
         }
     }
     let total = fichiers.iter().map(|f| f.taille).sum();
-    Ok(Entry { id, t: now(), nom: r.nom.to_string(), titre: r.titre.to_string(), categorie: r.categorie, action: r.action, vers: r.vers.to_path_buf(), fichiers, dossiers_crees: created, taille_totale: total, plan: true, statut: "fait".into(), motif: String::new() })
+    Ok(Entry { id, t: now(), nom: r.nom.to_string(), titre: r.titre.to_string(), categorie: r.categorie, action: r.action, vers: r.vers.to_path_buf(), fichiers, dossiers_crees: created, taille_totale: total, plan: true, remplaces: vec![], statut: "fait".into(), motif: String::new() })
+}
+
+/// « Déplacer » : retire les originaux rangés, puis les dossiers restés vides.
+fn remove_sources(source: &Path, fichiers: &[Fichier]) {
+    for f in fichiers {
+        let _ = fs::remove_file(&f.src);
+    }
+    if source.is_dir() {
+        let mut dirs: Vec<PathBuf> = WalkDir::new(source).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_dir()).map(|e| e.into_path()).collect();
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for d in dirs {
+            let _ = fs::remove_dir(&d);
+        }
+    }
+}
+
+pub struct ReplaceRequest<'a> {
+    pub nom: &'a str,
+    pub titre: &'a str,
+    pub categorie: Option<Category>,
+    pub source: &'a Path,
+    /// Dossier où préparer la nouvelle version (même disque que la destination).
+    pub ancre: &'a Path,
+    pub vers: &'a Path,
+    pub placements: &'a [Placement],
+    pub retraits: &'a [Retrait],
+    pub action: Action,
+    pub method: Method,
+    pub settle_minutes: u64,
+}
+
+/// Remplace d'anciennes versions : la nouvelle est d'abord copiée et vérifiée à part, puis l'ancienne part à la
+/// corbeille (simple renommage), puis la nouvelle prend sa place. En cas d'échec, tout est remis comme avant.
+pub fn execute_replace(r: &ReplaceRequest) -> Result<Entry, ExecError> {
+    if !r.source.exists() {
+        return Err(ExecError::SourceAbsente(r.source.to_path_buf()));
+    }
+    refuse_symlink(r.source)?;
+    if r.placements.is_empty() || r.retraits.is_empty() {
+        return Err(ExecError::Fatal("rien à remplacer".into()));
+    }
+    match check_settled(r.source, r.settle_minutes) {
+        Settle::Pret => {}
+        Settle::Transfert { fichier } => return Err(ExecError::PasPret(format!("transfert en cours ({fichier})"))),
+        Settle::Attente { minutes } => return Err(ExecError::PasPret(format!("modifié récemment, encore {minutes} min"))),
+        Settle::Vide => return Err(ExecError::PasPret("aucune vidéo pour l'instant (fichiers pas encore arrivés)".into())),
+    }
+    // L'ancienne version est-elle toujours celle qu'on a comparée ?
+    for x in r.retraits {
+        if !x.chemin.exists() || size_of(&x.chemin) != x.taille {
+            return Err(ExecError::Verification(format!("{} a changé depuis l'analyse", x.chemin.display())));
+        }
+        refuse_symlink(&x.chemin)?;
+        if x.chemin == x.racine || !x.chemin.starts_with(&x.racine) || r.source.starts_with(&x.chemin) || x.chemin.starts_with(r.source) {
+            return Err(ExecError::Fatal(format!("retrait refusé : {}", x.chemin.display())));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for p in r.placements {
+        if !p.src.exists() {
+            return Err(ExecError::SourceAbsente(p.src.clone()));
+        }
+        refuse_symlink(&p.src)?;
+        if p.dst.exists() && !r.retraits.iter().any(|x| p.dst.starts_with(&x.chemin)) {
+            return Err(ExecError::Existe(p.dst.clone()));
+        }
+        if !seen.insert(p.dst.clone()) || p.dst.starts_with(r.source) {
+            return Err(ExecError::Fatal(format!("destination refusée : {}", p.dst.display())));
+        }
+    }
+
+    let id = unique_id();
+    let anchor = nearest_existing(r.ancre);
+    let staging_root = anchor.join(format!(".kesal-en-cours-{id}"));
+    let trash_id = format!("{}-{id}", now());
+    let mut fichiers: Vec<Fichier> = Vec::new();
+    let mut staged: Vec<PathBuf> = Vec::new();
+    let mut retired: Vec<Remplace> = Vec::new();
+    let mut placed: Vec<PathBuf> = Vec::new();
+    let mut created: Vec<PathBuf> = Vec::new();
+
+    let result: Result<(), ExecError> = (|| {
+        fs::create_dir_all(&staging_root).map_err(|e| io_err("dossier provisoire", e))?;
+        for (i, p) in r.placements.iter().enumerate() {
+            let tmp = staging_root.join(i.to_string());
+            let m = place_file(&p.src, &tmp, r.method)?;
+            let taille = fs::metadata(&p.src).map(|m| m.len()).unwrap_or(0);
+            if fs::metadata(&tmp).map(|m| m.len()).ok() != Some(taille) {
+                return Err(ExecError::Verification(format!("{} : copie incomplète", p.dst.display())));
+            }
+            fichiers.push(Fichier { src: p.src.clone(), dst: p.dst.clone(), taille, methode: m.into() });
+            staged.push(tmp);
+        }
+        for f in &fichiers {
+            if fs::metadata(&f.src).map(|m| m.len()).unwrap_or(0) != f.taille {
+                return Err(ExecError::Verification(format!("{} a changé pendant la copie", f.src.display())));
+            }
+        }
+        for x in r.retraits {
+            let rel = x.chemin.strip_prefix(&x.racine).map_err(|_| ExecError::Fatal("retrait hors de la bibliothèque".into()))?;
+            let to = x.racine.join(CORBEILLE).join(&trash_id).join(rel);
+            let parent = to.parent().ok_or_else(|| ExecError::Io("corbeille sans dossier".into()))?;
+            fs::create_dir_all(parent).map_err(|e| io_err("création de la corbeille", e))?;
+            fs::rename(&x.chemin, &to).map_err(|e| io_err(&format!("mise à la corbeille de {}", x.chemin.display()), e))?;
+            retired.push(Remplace { origine: x.chemin.clone(), corbeille: to, taille: x.taille });
+        }
+        for (f, tmp) in fichiers.iter().zip(&staged) {
+            let parent = f.dst.parent().ok_or_else(|| ExecError::Io("destination sans dossier".into()))?;
+            created.extend(first_missing_ancestors(parent));
+            fs::create_dir_all(parent).map_err(|e| io_err(&format!("création de {}", parent.display()), e))?;
+            if f.dst.exists() {
+                return Err(ExecError::Existe(f.dst.clone()));
+            }
+            fs::rename(tmp, &f.dst).map_err(|e| io_err("mise en place finale", e))?;
+            placed.push(f.dst.clone());
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        for p in &placed {
+            let _ = fs::remove_file(p);
+        }
+        for d in created.iter().rev() {
+            let _ = fs::remove_dir(d);
+        }
+        if let Err(er) = restore(&retired) {
+            return Err(ExecError::Fatal(format!("{e}. ATTENTION, remise en place incomplète : {er}")));
+        }
+        let _ = fs::remove_dir_all(&staging_root); // uniquement notre dossier provisoire
+        return Err(e);
+    }
+    let _ = fs::remove_dir(&staging_root);
+    if r.action == Action::Move {
+        remove_sources(r.source, &fichiers);
+    }
+    let total = fichiers.iter().map(|f| f.taille).sum();
+    Ok(Entry { id, t: now(), nom: r.nom.to_string(), titre: r.titre.to_string(), categorie: r.categorie, action: r.action, vers: r.vers.to_path_buf(), fichiers, dossiers_crees: created, taille_totale: total, plan: true, remplaces: retired, statut: "fait".into(), motif: String::new() })
+}
+
+/// Remet à leur place les versions parties à la corbeille.
+fn restore(list: &[Remplace]) -> Result<(), ExecError> {
+    for x in list.iter().rev() {
+        if let Some(p) = x.origine.parent() {
+            fs::create_dir_all(p).map_err(|e| io_err("recréation du dossier", e))?;
+        }
+        if x.origine.exists() && !clear_empty_shell(&x.origine) {
+            return Err(ExecError::Existe(x.origine.clone()));
+        }
+        fs::rename(&x.corbeille, &x.origine).map_err(|e| io_err(&format!("restauration de {}", x.origine.display()), e))?;
+        // dossiers de la corbeille restés vides
+        let mut cur = x.corbeille.parent();
+        while let Some(d) = cur {
+            if fs::remove_dir(d).is_err() || d.file_name().map_or(false, |n| n == CORBEILLE) {
+                break;
+            }
+            cur = d.parent();
+        }
+    }
+    Ok(())
+}
+
+/// Vide ce qui est dans la corbeille depuis plus de `max_age_secs` (la date est dans le nom du dossier).
+pub fn purge_trash(roots: &[PathBuf], max_age_secs: u64) -> usize {
+    let mut removed = 0;
+    for root in roots {
+        let trash = root.join(CORBEILLE);
+        let Ok(rd) = fs::read_dir(&trash) else { continue };
+        for e in rd.filter_map(|e| e.ok()) {
+            if !e.file_type().map_or(false, |t| t.is_dir()) {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(t) = name.split('-').next().and_then(|s| s.parse::<u64>().ok()) else { continue };
+            if now().saturating_sub(t) >= max_age_secs && fs::remove_dir_all(e.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        let _ = fs::remove_dir(&trash); // seulement si vide
+    }
+    removed
 }
 
 /// Annule un rangement : retire ce qui a été créé (et remet l'original pour un déplacement).
@@ -472,6 +668,20 @@ pub fn undo(e: &Entry) -> Result<(), ExecError> {
         return Err(ExecError::Io("ce rangement n'est pas actif".into()));
     }
     // Contrôle avant toute suppression.
+    if let Some(x) = e.remplaces.iter().find(|x| !x.corbeille.exists()) {
+        return Err(ExecError::Fatal(format!("l'ancienne version n'est plus dans la corbeille (vidée après {CORBEILLE_JOURS} jours) : {}", x.origine.display())));
+    }
+    if !e.remplaces.is_empty() {
+        if let Some(f) = e.fichiers.iter().find(|f| !f.dst.exists()) {
+            return Err(ExecError::Verification(format!("{} n'est plus là (déplacé ou remplacé depuis) : annulation refusée", f.dst.display())));
+        }
+    }
+    for x in &e.remplaces {
+        let ours = e.fichiers.iter().any(|f| f.dst.starts_with(&x.origine));
+        if x.origine.exists() && !ours {
+            return Err(ExecError::Existe(x.origine.clone()));
+        }
+    }
     for f in &e.fichiers {
         match fs::metadata(&f.dst) {
             Ok(m) if m.len() != f.taille => return Err(ExecError::Verification(format!("{} a été modifié depuis le rangement : annulation refusée", f.dst.display()))),
@@ -507,7 +717,7 @@ pub fn undo(e: &Entry) -> Result<(), ExecError> {
     for d in e.dossiers_crees.iter().rev() {
         let _ = fs::remove_dir(d);
     }
-    Ok(())
+    restore(&e.remplaces)
 }
 
 /// Historique des rangements, enregistré dans `history.json`.
@@ -558,6 +768,10 @@ impl History {
         let v = self.entries.lock().unwrap();
         let last = v.iter().rev().find(|e| e.nom == nom)?;
         (last.statut == "erreur").then(|| now().saturating_sub(last.t))
+    }
+    /// Un remplacement de cet élément a-t-il été annulé ? (en Auto, on ne le refait pas tout seul)
+    pub fn replacement_undone(&self, nom: &str) -> bool {
+        self.entries.lock().unwrap().iter().any(|e| e.nom == nom && !e.remplaces.is_empty() && e.statut == "annule")
     }
     pub fn get(&self, id: &str) -> Option<Entry> {
         self.entries.lock().unwrap().iter().find(|e| e.id == id).cloned()

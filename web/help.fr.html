@@ -13,7 +13,7 @@
 <ul>
   <li>🛡️ <b>Simulation</b> (défaut) : rien n'est écrit. L'onglet <b>Simulation</b> montre tout ce qui serait fait (fichiers, volume, dossiers, renommages, doublons). Sur chaque élément, <b>Essayer sur cet élément</b> en copie un seul, annulable, pour voir le résultat sans toucher au reste.</li>
   <li>✋ <b>Manuel</b> : vous validez chaque élément (<b>Valider et ranger</b>) et pouvez changer son dossier de destination avant.</li>
-  <li>⚡ <b>Auto</b> : l'appli surveille le dossier d'arrivée toutes les N minutes et range seule ce qui est sûr. Doublons et doutes ne sont jamais rangés seuls.</li>
+  <li>⚡ <b>Auto</b> : l'appli surveille le dossier d'arrivée toutes les N minutes et range seule ce qui est sûr. Un doublon nettement de meilleure qualité remplace l'ancien (voir <b>Doublons</b>). Les doutes ne sont jamais traités seuls.</li>
 </ul>
 <p>Chaque rangement est annulable (Historique). Passer en Manuel ou Auto demande une analyse déjà faite et une confirmation.</p>
 
@@ -32,7 +32,8 @@
   <li><b>Copier</b> : l'original reste (ex. votre dossier Téléchargements surveillé : les nouveaux films et séries sont copiés au bon endroit). <b>Déplacer</b> : l'original disparaît après vérification de la copie (ex. dossier d'arrivée d'une seedbox).</li>
   <li><b>Attendre avant de ranger</b> : un élément n'est rangé que si aucun fichier temporaire (<code>.!sync</code>…) n'est présent <i>et</i> si rien de nouveau n'est arrivé depuis N minutes (utile pour une saison dont les épisodes arrivent un par un).</li>
   <li><b>Règles</b> : forcent une catégorie (« Pékin Express → télé »).</li>
-  <li><b>Doublons</b> : ce qui est déjà dans la bibliothèque n'est jamais recopié. Si une saison entière arrive alors que vous avez déjà certains épisodes, seuls les épisodes manquants sont rangés.</li>
+  <li><b>Doublons</b> : ce qui est déjà dans la bibliothèque n'est pas recopié. Si une saison entière arrive alors que vous avez déjà certains épisodes, seuls les épisodes manquants sont rangés.</li>
+  <li><b>Remplacer par une meilleure qualité</b> : sur un doublon, comparez les deux versions puis cliquez sur <b>Remplacer</b> (mode Manuel ou Auto). En <b>Auto</b>, c'est fait seul uniquement si la nouvelle est <i>sûrement</i> meilleure : résolution plus haute (ou meilleure source), résolution connue des deux côtés, aucune langue perdue, pas de version filmée en salle, fichier pas deux fois plus petit, titre et année sûrs. La qualité est lue <b>dans les noms</b> : l'appli n'ouvre pas les vidéos. L'ancienne version part dans le dossier caché <code>.kesal-corbeille</code>, vidé après <b>7 jours</b> ; jusque-là, l'Historique permet d'annuler. La place n'est libérée qu'au vidage. Les épisodes sont remplacés un par un, les films contenus dans un même dossier (saga) ne sont jamais touchés. Indisponible avec le nommage personnalisé.</li>
 </ul>
 
 <h3 id="methode">Méthode de copie</h3>

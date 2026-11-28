@@ -9,7 +9,7 @@ Pourquoi ? Sonarr et Radarr s'appuient sur TheTVDB, qui donne souvent des titres
 ## Ce que ça fait
 
 - Surveille un ou plusieurs **dossiers d'arrivée** (Resilio Sync, client torrent…) et attend que les transferts soient finis.
-- Reconnaît chaque film ou série avec **TMDB**, choisit le bon dossier (série existante, nouvelle saison, catégorie) et détecte les **doublons**.
+- Reconnaît chaque film ou série avec **TMDB**, choisit le bon dossier (série existante, nouvelle saison, catégorie) et détecte les **doublons**. Une version de **meilleure qualité** peut remplacer l'ancienne (à la demande, ou seule en mode Auto), qui reste 7 jours en corbeille.
 - **Trois modes**, au choix en haut de l'interface : Simulation (rien n'est écrit), Manuel (vous validez chaque élément) ou Auto (range seul ce qui est sûr).
 - **Copier** ou **Déplacer** selon le dossier d'arrivée. Copie instantanée sur Btrfs/XFS (reflink).
 - En cas de doute, l'élément va dans **À trier** : vous choisissez, l'appli s'en souvient.

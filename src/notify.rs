@@ -17,6 +17,11 @@ fn plain(e: reqwest::Error) -> String {
     e.without_url().to_string()
 }
 
+/// En-tête d'authentification de Jellyfin : Jellyfin 12 refuse l'ancien `X-Emby-Token`.
+fn jellyfin_auth(token: &str) -> String {
+    format!("MediaBrowser Token=\"{}\"", token.trim())
+}
+
 /// Sections Plex : (numéro, titre, dossiers).
 async fn plex_sections(cfg: &Config, sec: &Secrets) -> Result<Vec<(String, String, Vec<String>)>, String> {
     let url = format!("{}/library/sections", base(&cfg.integrations.plex_url));
@@ -54,7 +59,7 @@ pub async fn refresh(cfg: &Config, sec: &Secrets, cat: Category, dest_root: &Pat
     }
     if !cfg.integrations.jellyfin_url.is_empty() && !sec.jellyfin.is_empty() {
         let url = format!("{}/Library/Refresh", base(&cfg.integrations.jellyfin_url));
-        match client().post(&url).header("X-Emby-Token", &sec.jellyfin).send().await {
+        match client().post(&url).header("Authorization", jellyfin_auth(&sec.jellyfin)).send().await {
             Ok(r) if r.status().is_success() => out.push((true, "Jellyfin : rafraîchissement demandé".into())),
             Ok(r) => out.push((false, format!("Jellyfin a répondu {}", r.status()))),
             Err(e) => out.push((false, format!("Jellyfin : {}", plain(e)))),
@@ -117,7 +122,7 @@ pub async fn test_all(cfg: &Config, sec: &Secrets) -> Value {
     let jf = if cfg.integrations.jellyfin_url.is_empty() || sec.jellyfin.is_empty() {
         serde_json::json!({"ok": null, "message": "non configuré"})
     } else {
-        match c.get(format!("{}/System/Info", base(&cfg.integrations.jellyfin_url))).header("X-Emby-Token", &sec.jellyfin).send().await {
+        match c.get(format!("{}/System/Info", base(&cfg.integrations.jellyfin_url))).header("Authorization", jellyfin_auth(&sec.jellyfin)).send().await {
             Ok(r) if r.status().is_success() => {
                 let v: Value = r.json().await.unwrap_or_default();
                 serde_json::json!({"ok": true, "message": format!("Jellyfin {} « {} »", v["Version"].as_str().unwrap_or("?"), v["ServerName"].as_str().unwrap_or("?"))})

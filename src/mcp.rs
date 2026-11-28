@@ -326,7 +326,7 @@ pub fn tools_def() -> Vec<Value> {
         tool("get_settings", "Return the current settings (language, arrival folders, destination folders per category, extra film libraries, rules, naming, integrations, copy method, scan interval, dry-run flag). Secrets are masked by the app (only a 'configured' flag and the last 4 characters); they cannot be revealed.", json!({}), &[], true),
         tool(
             "configure",
-            "PARTIAL settings update: only the fields you pass are changed, everything else is kept. Never changes dry-run (use set_dry_run). Semantics: `inputs` and `film_libraries` and `rules` REPLACE the whole list; `destinations` is merged per category (use an empty string to remove a category); `naming` is merged field by field (a preset name string is accepted as a shortcut). Secrets (tmdb_key, plex_token, jellyfin_key, ha_token) are optional and write-only: prefer asking the user to type them in the web UI. Do NOT set auto_range=true without the user's explicit agreement: once dry-run is off, it makes the app copy files by itself after every scan.",
+            "PARTIAL settings update: only the fields you pass are changed, everything else is kept. Never changes dry-run (use set_dry_run). Semantics: `inputs` and `film_libraries` and `rules` REPLACE the whole list; `destinations` is merged per category (use an empty string to remove a category); `naming` is merged field by field (a preset name string is accepted as a shortcut). Secrets (tmdb_key, plex_token, jellyfin_key, ha_token) are optional and write-only: prefer asking the user to type them in the web UI. Do NOT set auto_range=true without the user's explicit agreement: once dry-run is off, it makes the app copy files by itself after every scan, and replace library files with clearly better versions (old ones kept 7 days in a trash folder).",
             json!({
                 "language": {"type": "string", "description": "Language of TMDB titles, e.g. fr-FR, en-US, es-ES."},
                 "inputs": {"type": "array", "description": "Arrival folders (replaces the whole list).", "items": {"type": "object", "properties": {
@@ -348,7 +348,7 @@ pub fn tools_def() -> Vec<Value> {
                 "ha_service": {"type": "string", "description": "Home Assistant notify service, e.g. notify.mobile_app_phone."},
                 "copy_method": {"type": "string", "enum": ["auto", "reflink", "hardlink", "copy"], "description": "auto = reflink, then hard link, then plain copy."},
                 "scan_interval_min": {"type": "integer", "minimum": 0, "description": "Automatic analysis every N minutes (0 = only on demand)."},
-                "auto_range": {"type": "boolean", "description": "After each scan, file the safe items automatically (ignored while dry-run is on). Ask the user first."},
+                "auto_range": {"type": "boolean", "description": "After each scan, file the safe items automatically and replace duplicates by clearly better versions (old ones kept 7 days). Ignored while dry-run is on. Ask the user first."},
                 "tmdb_key": {"type": "string", "description": "TMDB API key or v4 read token (write-only secret)."},
                 "plex_token": {"type": "string", "description": "Plex token (write-only secret)."},
                 "jellyfin_key": {"type": "string", "description": "Jellyfin API key (write-only secret)."},

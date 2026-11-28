@@ -27,13 +27,13 @@ const TIPS = {
   calme: "Un élément n'est rangé que si aucun fichier temporaire n'est présent et si rien de nouveau n'est arrivé depuis ce nombre de minutes.",
   destinations: "Un dossier par catégorie. Une série existante reçoit la nouvelle saison ; sinon un dossier est créé.",
   regles: "Forcer la catégorie d'un titre (ex. « Pékin Express » → télé). Prioritaire sur TMDB.",
-  doublons: "Ce qui est déjà dans la bibliothèque n'est jamais recopié.",
+  doublons: "Ce qui est déjà dans la bibliothèque n'est pas recopié. Une meilleure version peut le remplacer (l'ancien est gardé 7 jours).",
   nommage: "Par défaut, noms d'origine gardés. Vous pouvez cocher les éléments à garder dans le nom (année, résolution, codec…).",
   methode: "Reflink (instantané, sans place en plus), sinon lien physique, sinon copie normale.",
   fonctionnement: "Mode (simulation / manuel / automatique), méthode de copie et analyse automatique.",
   essai: "Simulation : l'appli analyse et propose, mais ne copie, ne déplace et ne supprime rien.",
   simulation: "Tout ce qui serait fait : fichiers, volume, dossiers créés, renommages, doublons. Rien n'est écrit.",
-  auto: "Analyse seule toutes les N minutes et range ce qui est sûr. Doublons et doutes ne sont jamais rangés seuls.",
+  auto: "Analyse seule toutes les N minutes, range ce qui est sûr et remplace les versions nettement moins bonnes. Les doutes attendent votre choix.",
   services: "Après un rangement, Plex / Jellyfin rafraîchissent seulement le dossier concerné. Facultatif.",
   attente: "Chaque élément arrivé et ce que l'appli en ferait. Rien n'est exécuté en simulation.",
   trier: "Quand l'appli hésite, elle ne range pas : vous choisissez la bonne fiche, elle s'en souvient.",
@@ -73,7 +73,7 @@ async function setMode(m) {
   if (m !== "simulation") {
     if (!st.dernier_scan) { toast("Lancez d'abord une analyse et regardez la Simulation."); return; }
     const msg = m === "auto"
-      ? `Passer en mode AUTO ?\n\nL'appli analysera le dossier d'arrivée toutes les ${st.intervalle_min || 2} min et rangera seule ce qui est sûr (action choisie pour chaque dossier : copier ou déplacer). Doublons et doutes ne sont jamais rangés seuls. Chaque rangement reste annulable.`
+      ? `Passer en mode AUTO ?\n\nL'appli analysera le dossier d'arrivée toutes les ${st.intervalle_min || 2} min et rangera seule ce qui est sûr (action choisie pour chaque dossier : copier ou déplacer).\n\nUn doublon de MEILLEURE qualité REMPLACE l'ancien : celui-ci part dans une corbeille, vidée après 7 jours.\n\nLes doutes ne sont jamais traités seuls. Chaque action reste annulable.`
       : `Passer en mode MANUEL ?\n\nRien ne se fera tout seul : vous validez chaque élément avec « Valider et ranger ». Chaque rangement reste annulable.`;
     if (!confirm(msg)) return;
   }
@@ -187,7 +187,7 @@ function rapportTexte(r) {
   L.push(`Doublons : ${c.doublon || 0} · À trier : ${c.a_trier || 0} · En attente : ${c.attendre || 0} · Ignorés : ${c.ignorer || 0}`, "");
   const sec = (k, titre, f) => { const l = r.lignes.filter((x) => x.decision === k); if (!l.length) return; L.push(`== ${titre} (${l.length}) ==`); l.forEach((x) => L.push(...f(x))); L.push(""); };
   sec("ranger", "À RANGER", (x) => [`• ${x.nom}`, `    → ${x.vers}  [${x.raison}, ${x.fichiers} fichier(s), ${GO(x.octets)}]`, ...x.changements.map((m) => `      ${m.de}  →  ${m.vers}`)]);
-  sec("doublon", "DOUBLONS (déjà présents, rien ne sera copié)", (x) => [`• ${x.nom}`, `    déjà : ${x.vers} — ${x.raison}`]);
+  sec("doublon", "DOUBLONS (déjà présents)", (x) => [`• ${x.nom}`, `    déjà : ${x.vers} — ${x.raison}`, ...(x.remplaces_auto ? [`    serait remplacé en mode Auto : ${x.remplaces_auto} version(s)`] : [])]);
   sec("a_trier", "À TRIER (vous devrez choisir)", (x) => [`• ${x.nom} — ${x.raison}`]);
   sec("attendre", "EN ATTENTE", (x) => [`• ${x.nom} — ${x.raison}`]);
   sec("ignorer", "IGNORÉS", (x) => [`• ${x.nom} — ${x.raison}`]);
@@ -205,11 +205,11 @@ async function vSim(v) {
     <p class="lead">Tout ce que l'appli ferait si vous la laissiez travailler. <b>Rien n'est écrit</b> tant que vous ne changez pas de mode.</p>
     ${none ? `<div class="empty"><b>Pas encore d'analyse</b>Cliquez sur « ${t("scan")} » en haut à droite.</div>` : `
     <div class="grid">${stat(c.ranger || 0, "à ranger")}${stat(T.fichiers, "fichiers à transférer")}${stat(GO(T.octets), "volume concerné")}${stat(T.nouveaux_dossiers, "nouveaux dossiers")}
-      ${stat(T.renommes, "fichiers renommés")}${stat(c.doublon || 0, "doublons (ignorés)")}${stat(c.a_trier || 0, "à trier")}</div>
+      ${stat(T.renommes, "fichiers renommés")}${stat(c.doublon || 0, "doublons")}${stat(c.a_trier || 0, "à trier")}</div>
     <p class="muted" style="margin-top:8px">Méthode de copie : <b>${esc(r.methode)}</b>. Avec reflink ou lien physique, le volume concerné n'occupe pas de place en plus.</p>
     <div class="chips" style="margin:10px 0"><button class="btn small" id="simDl">Télécharger le rapport (.txt)</button><button class="btn small" id="simCopy">Copier</button></div>
     ${lst("ranger", "À ranger", (x) => row(x, `<span class="tag ${x.raison === "nouveau dossier" ? "ok" : "info"}">${esc(x.raison)}</span><div class="path mono" style="font-size:12px">→ ${esc(x.vers)}</div><div class="muted" style="font-size:12px">${x.fichiers} fichier(s) · ${GO(x.octets)}</div>${r.essai ? `<button class="btn small" data-test="${esc(x.nom)}" style="margin-top:4px">Essayer sur cet élément</button>` : ""}${x.changements.length ? `<details class="ren"><summary>${x.changements.length} renommage(s)</summary>${x.changements.slice(0, 10).map((m) => `<div class="mono">${esc(m.de)} → ${esc(m.vers)}</div>`).join("")}</details>` : ""}`), true)}
-    ${lst("doublon", "Doublons : déjà dans la bibliothèque, rien ne sera copié", (x) => row(x, `<span class="tag dup">Doublon</span><div class="path mono" style="font-size:12px">déjà : ${esc(x.vers)}</div>`), false)}
+    ${lst("doublon", "Doublons : déjà dans la bibliothèque", (x) => row(x, `<span class="tag dup">Doublon</span><div class="path mono" style="font-size:12px">déjà : ${esc(x.vers)}</div>${x.remplacables ? `<div class="muted" style="font-size:12px">${x.remplaces_auto} version(s) de meilleure qualité seraient remplacées en mode Auto, sur ${x.remplacables} comparée(s) (détail dans « En attente »).</div>` : ""}`), false)}
     ${lst("a_trier", "À trier : l'appli hésite, vous choisirez", (x) => row(x, `<span class="tag warn">${esc(x.raison)}</span>`), false)}
     ${lst("attendre", "Transfert en cours (pas fini)", (x) => row(x, `<span class="tag warn">${esc(x.raison)}</span>`), false)}`}
     ${none ? "" : `<div class="banner info" style="margin-top:14px"><span>👆</span><span>Le résultat vous convient ? Choisissez le mode en haut : <b>Manuel</b> (vous validez chaque élément) ou <b>Auto</b> (l'appli surveille et range seule). Vous pouvez aussi <b>essayer sur un seul élément</b> ci-dessus, sans toucher au reste de la bibliothèque.</span></div>`}`;
@@ -222,6 +222,31 @@ async function vSim(v) {
 
 // ---------- En attente (plan) ----------
 function decisionOf(it) { return it.decision.decision; }
+const quality = (v) => [v.resolution || "résolution ?", v.source, v.codec, v.hdr ? "HDR" : "", v.langs.join(" + ") || "langue ?", GO(v.taille)].filter(Boolean).join(" · ");
+// Comparaison ancien / nouveau d'un doublon, avec le bouton « Remplacer » (hors simulation).
+function replaceBox(it) {
+  const rep = it.remplacement; if (!rep) return "";
+  const real = S.status && !S.status.essai; const autoMode = S.status && S.status.auto_range;
+  const n = rep.paires.length, na = rep.paires.filter((p) => p.auto).length;
+  const line = (p) => `<div style="margin:6px 0"><b>${esc(p.libelle)}</b> <span class="tag ${p.auto ? "ok" : "warn"}">${p.auto ? "meilleure qualité" : "pas automatique"} : ${esc(p.motif)}</span>
+    <div>Actuel : ${esc(quality(p.ancien))}<br><span class="mono muted">${esc(p.ancien.chemin)}</span></div>
+    <div>Nouveau : ${esc(quality(p.nouveau))}<br><span class="mono muted">${esc(p.nouveau.nom)}</span></div></div>`;
+  return `<details class="ren" ${n <= 2 ? "open" : ""}><summary>Comparer les versions (${n})${na ? ` · ${na} de meilleure qualité` : ""}</summary>${rep.paires.map(line).join("")}</details>
+    ${na && autoMode && real ? `<span class="muted">Mode Auto : les versions marquées « meilleure qualité » sont remplacées seules.</span>` : ""}
+    ${real ? `<div class="actions"><button class="btn small ${na === n ? "primary" : ""}" data-replace="${esc(it.nom)}">Remplacer ${n > 1 ? `les ${n} versions` : "l'ancien"}…</button></div>` : `<span class="muted">Passez en Manuel ou Auto pour pouvoir remplacer.</span>`}`;
+}
+function bindReplace(root) {
+  root.querySelectorAll("[data-replace]").forEach((b) => b.addEventListener("click", async () => {
+    const it = S.items.find((i) => i.nom === b.dataset.replace); if (!it || !it.remplacement) return;
+    const pairs = it.remplacement.paires; const doubtful = pairs.filter((p) => !p.auto);
+    const lines = pairs.slice(0, 8).map((p) => `${p.libelle}\n  actuel : ${quality(p.ancien)}\n  nouveau : ${quality(p.nouveau)}`).join("\n");
+    const warn = doubtful.length ? `\n\n⚠️ ATTENTION : ${doubtful.length} version(s) ne sont PAS sûrement meilleures (${[...new Set(doubtful.map((p) => p.motif))].join(" ; ")}).` : "";
+    if (!confirm(`Remplacer par la nouvelle version ?\n\n${it.nom}\n\n${lines}${pairs.length > 8 ? `\n… et ${pairs.length - 8} autres` : ""}${warn}\n\nL'ancien part dans une corbeille gardée 7 jours (annulable depuis l'Historique).`)) return;
+    b.disabled = true;
+    try { await api("/api/replace", { method: "POST", body: { nom: b.dataset.replace } }); launched(b, b.dataset.replace, "Remplacement lancé…", []); }
+    catch (e) { toast(e.message); b.disabled = false; }
+  }));
+}
 function itemCard(it, opts = {}) {
   const d = it.decision, r = it.reconnu;
   const title = r ? `${esc(r.titre)}${r.annee ? ` <span class="muted">(${r.annee})</span>` : ""}` : `<span class="muted">${esc(it.release.title || "—")}</span>`;
@@ -240,7 +265,7 @@ function itemCard(it, opts = {}) {
         detail += `<details class="ren"><summary>${renum}${d.renommages.length} fichier(s) ${named ? "renommé(s)" : "modifié(s)"} — voir l'aperçu</summary>${d.renommages.map((x) => `<div class="mono">${esc(named ? x.ancien : x.ancien.split("/").pop())}<br>→ ${esc(named ? x.nouveau : x.nouveau.split("/").pop())}</div>`).join("")}</details>`;
       }
       break;
-    case "doublon": tags.unshift(`<span class="tag dup">Doublon</span>`); detail = `<span class="path">${esc(d.raison)} — <span class="mono">${esc(short(d.existant, 80))}</span></span>`; break;
+    case "doublon": tags.unshift(`<span class="tag dup">Doublon</span>`); detail = `<span class="path">${esc(d.raison)} — <span class="mono">${esc(short(d.existant, 80))}</span></span>` + replaceBox(it); break;
     case "a_trier": tags.unshift(`<span class="tag warn">À trier</span>`); detail = `<span class="path">${esc(d.raison)}</span>`; break;
     case "attendre": tags.unshift(`<span class="tag warn">En attente</span>`); detail = `<span class="path">${esc(d.raison)}</span>`; break;
     case "ignorer": tags.unshift(`<span class="tag">Ignoré</span>`); detail = `<span class="path">${esc(d.raison)}</span>`; break;
@@ -262,7 +287,7 @@ function itemCard(it, opts = {}) {
 S.pending = new Set();
 function launched(b, nom, msg, extra) {
   S.pending.add(nom);
-  const card = b.closest(".card"); if (card && S.view === "plan") card.remove();
+  const card = b.closest(".item, .card"); if (card && S.view === "plan") card.remove();
   toast(msg);
   const finish = async () => { S.pending.delete(nom); await loadPlan(); invalidate("accueil", "plan", "trier", "historique", ...extra); await refreshStatus(); render(); };
   let n = 0;
@@ -311,7 +336,7 @@ async function vPlan(v) {
     ${S.items.length === 0 ? `<div class="empty"><b>Rien à afficher</b>Lancez une analyse avec le bouton en haut à droite.</div>` :
       list.length === 0 ? `<div class="empty"><b>Aucun élément dans cette catégorie</b></div>` : list.map((i) => itemCard(i)).join("")}`;
   v.querySelectorAll("[data-f]").forEach((b) => b.addEventListener("click", () => { S.filter = b.dataset.f; vPlan(v); }));
-  bindFix(v); bindRun(v); bindTest(v); bindDest(v);
+  bindFix(v); bindRun(v); bindTest(v); bindDest(v); bindReplace(v);
   const ra = $("#runAll");
   if (ra) ra.onclick = async () => {
     if (!confirm(`Ranger les ${list.length} élément(s) « À ranger » ? Chaque rangement pourra être annulé depuis l'Historique.`)) return;
@@ -377,16 +402,18 @@ async function vHistory(v) {
   v.innerHTML = `<h2>Historique ${helpBtn("historique")}</h2><p class="lead">Chaque rangement : avant → après, avec un bouton pour l'annuler.</p>
   ${h.length === 0 ? `<div class="empty"><b>Aucun rangement pour l'instant</b>En mode essai à blanc, rien n'est exécuté, donc rien n'est écrit ici.</div>` :
     h.map((e) => `<div class="card"><div class="row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-      <span class="tag ${e.statut === "fait" || resolved(e) ? "ok" : e.statut === "erreur" ? "bad" : ""}">${e.statut === "fait" ? "Rangé" : resolved(e) ? "Erreur résolue" : e.statut === "erreur" ? "Erreur" : "Annulé"}</span>
+      <span class="tag ${e.statut === "fait" || resolved(e) ? "ok" : e.statut === "erreur" ? "bad" : ""}">${e.statut === "fait" ? ((e.remplaces || []).length ? "Remplacé" : "Rangé") : resolved(e) ? "Erreur résolue" : e.statut === "erreur" ? "Erreur" : "Annulé"}</span>
       <b>${esc(e.titre)}</b>${e.categorie ? `<span class="tag info">${catName(e.categorie)}</span>` : ""}
       <span class="muted">${new Date(e.t * 1000).toLocaleString()}</span>${e.taille_totale ? `<span class="muted">· ${fmtSize(e.taille_totale)}</span>` : ""}
       ${e.fichiers[0] ? `<span class="tag">${esc(e.fichiers[0].methode)}</span>` : ""}</div>
       <div class="mono muted" style="margin-top:6px">${esc(e.nom)}</div><div class="mono" style="margin-top:2px">→ ${esc(e.vers)}</div>
       ${e.motif ? `<div class="path">${esc(e.motif)}</div>` : ""}
+      ${e.statut === "fait" && (e.remplaces || []).length ? `<details class="ren"><summary>Ancienne version gardée en corbeille jusqu'au ${new Date((e.t + 7 * 86400) * 1000).toLocaleDateString()}</summary>${e.remplaces.map((x) => `<div class="mono">${esc(x.origine)}</div>`).join("")}</details>` : ""}
       <div class="actions">${e.statut === "fait" ? `<button class="btn small danger" data-undo="${esc(e.id)}">Annuler ce rangement</button>` : ""}
       ${e.statut === "erreur" && real && !resolved(e) ? `<button class="btn small" data-run="${esc(e.nom)}">Réessayer</button>` : ""}</div></div>`).join("")}`;
   v.querySelectorAll("[data-undo]").forEach((b) => b.addEventListener("click", async () => {
-    if (!confirm("Annuler ce rangement ? Les fichiers rangés par l'appli seront retirés de la bibliothèque. L'original dans le dossier d'arrivée n'est pas touché.")) return;
+    const entry = h.find((e) => e.id === b.dataset.undo) || {};
+    if (!confirm((entry.remplaces || []).length ? "Annuler ce remplacement ? La nouvelle version est retirée de la bibliothèque et l'ancienne revient à sa place. En mode Auto, l'appli ne refera pas ce remplacement toute seule." : "Annuler ce rangement ? Les fichiers rangés par l'appli seront retirés de la bibliothèque. L'original dans le dossier d'arrivée n'est pas touché.")) return;
     try { await api("/api/undo", { method: "POST", body: { id: b.dataset.undo } }); toast("Rangement annulé"); invalidate("accueil", "plan"); vHistory(v); } catch (e) { toast("Annulation refusée : " + e.message); }
   }));
   bindRun(v);

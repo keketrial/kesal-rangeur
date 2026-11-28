@@ -7,6 +7,7 @@ mod notify;
 mod norm;
 mod parser;
 mod plan;
+mod replace;
 mod tmdb;
 mod web;
 

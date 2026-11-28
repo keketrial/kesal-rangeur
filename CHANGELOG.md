@@ -1,5 +1,17 @@
 # Notes de version / Changelog
 
+## 0.1.5 — 28/11/2026
+
+**Nouveauté : remplacer un doublon par une meilleure qualité**
+- Sur un doublon, l'appli montre **les deux versions côte à côte** (résolution, source, langues, taille) et propose **Remplacer** (modes Manuel et Auto).
+- En mode **Auto**, le remplacement est fait seul, mais uniquement quand la nouvelle version est **sûrement meilleure** : aucune langue perdue, résolution connue des deux côtés, pas de version filmée en salle (CAM, TS, LD, MD), fichier pas deux fois plus petit, titre et année sûrs.
+- L'ancienne version n'est pas supprimée tout de suite : elle va dans `.kesal-corbeille`, vidée après **7 jours**. D'ici là, le remplacement est annulable depuis l'Historique.
+- Films (un dossier contenant plusieurs films n'est jamais touché) et séries, épisode par épisode. Disponible avec les noms d'origine gardés.
+- La qualité est lue dans les noms des fichiers et des dossiers.
+
+**Correction**
+- **Jellyfin 12** : nouvelle méthode de connexion (l'ancienne est refusée).
+
 ## 0.1.4 — 26/11/2026
 
 **Nouveauté**

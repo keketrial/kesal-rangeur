@@ -6,6 +6,7 @@ use crate::parser::{self, Release};
 use crate::tmdb::{self, Candidate, Media, Tmdb};
 use crate::naming::{self, Formats};
 use crate::norm;
+use crate::replace::{self, Remplacement};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -124,6 +125,8 @@ pub struct Item {
     /// Fiches TMDB proposées (pour « À trier » et pour l'affiche).
     pub candidats: Vec<Candidate>,
     pub decision: Decision,
+    /// Doublon qu'on peut remplacer par la version qui arrive.
+    pub remplacement: Option<Remplacement>,
 }
 
 /// Index des films déjà rangés (pour les doublons).
@@ -161,14 +164,20 @@ impl MovieIndex {
     }
     /// Cherche un film déjà présent qui porte l'un des titres donnés (même année à 1 près).
     pub fn find(&self, titles: &[&str], year: Option<u16>) -> Option<&(String, Option<u16>, u32, PathBuf)> {
-        self.entries.iter().find(|(t, y, _, _)| {
-            let year_ok = match (year, y) {
-                (Some(a), Some(b)) => a.abs_diff(*b) <= 1,
-                _ => true,
-            };
-            year_ok && titles.iter().any(|q| !q.is_empty() && norm::similarity(q, t) >= 0.93)
-        })
+        self.entries.iter().find(|e| movie_matches(e, titles, year))
     }
+    /// Tous les exemplaires qui correspondent.
+    pub fn find_all(&self, titles: &[&str], year: Option<u16>) -> Vec<&(String, Option<u16>, u32, PathBuf)> {
+        self.entries.iter().filter(|e| movie_matches(e, titles, year)).collect()
+    }
+}
+
+fn movie_matches((t, y, _, _): &(String, Option<u16>, u32, PathBuf), titles: &[&str], year: Option<u16>) -> bool {
+    let year_ok = match (year, y) {
+        (Some(a), Some(b)) => a.abs_diff(*b) <= 1,
+        _ => true,
+    };
+    year_ok && titles.iter().any(|q| !q.is_empty() && norm::similarity(q, t) >= 0.93)
 }
 
 /// Nettoie un nom pour en faire un nom de dossier.
@@ -422,6 +431,7 @@ impl Planner {
             reconnu: None,
             candidats: vec![],
             decision: Decision::Ignorer { raison: String::new() },
+            remplacement: None,
         };
         if library::is_junk_name(&name) {
             item.decision = Decision::Ignorer { raison: "fichier système".into() };
@@ -451,7 +461,84 @@ impl Planner {
             }
         }
         item.decision = self.decide(&mut item, input).await;
+        // Doublon : peut-on le remplacer par ce qui arrive ? (seulement avec les noms d'origine gardés)
+        if matches!(item.decision, Decision::Doublon { .. }) && self.cfg.naming.formats().is_none() {
+            item.remplacement = self.replacement(&item).await;
+            // La comparaison fichier par fichier est plus fiable que le nom du dossier seul : le motif la suit.
+            if let (Some(rep), Decision::Doublon { raison, .. }) = (&item.remplacement, &mut item.decision) {
+                if raison.starts_with("déjà présent (la nouvelle version") && !rep.paires.iter().any(|p| p.auto) {
+                    *raison = "déjà présent".into();
+                }
+            }
+        }
         item
+    }
+
+    /// Ce qui serait remplacé si on acceptait la version qui arrive à la place de celle de la bibliothèque.
+    async fn replacement(&self, item: &Item) -> Option<Remplacement> {
+        let rel = &item.release;
+        let known = item.reconnu.as_ref();
+        let mut titles: Vec<&str> = vec![rel.title.as_str()];
+        if let Some(r) = known {
+            titles.extend([r.titre.as_str(), r.titre_original.as_str()]);
+        }
+        let tmdb_year = known.and_then(|r| r.annee);
+        let is_series = known.map_or(rel.is_series_like(), |r| r.media == Media::Tv);
+        if !is_series {
+            let dest_root = self.cfg.destinations.get(&Category::Film)?;
+            let existing: Vec<(String, Option<u16>, PathBuf)> = self
+                .movies
+                .find_all(&titles, tmdb_year.or(rel.year))
+                .into_iter()
+                .chain(self.movies.find_all(&titles, rel.year))
+                .map(|(t, y, _, p)| (p.clone(), (t.clone(), *y)))
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .map(|(p, (t, y))| (t, y, p))
+                .collect();
+            let mut roots = self.cfg.film_libraries.clone();
+            roots.push(dest_root.clone());
+            let years: Vec<Option<u16>> = vec![rel.year, tmdb_year];
+            return tokio::task::block_in_place(|| {
+                replace::movie(&replace::Movie { source: &item.source, item_name: &item.nom, existing, roots: &roots, dest_root, category: Category::Film, titles: &titles, years: &years })
+            });
+        }
+        let lib = self.find_series_years(&titles, tmdb_year, rel.year)?;
+        let category = *self.series.iter().find(|(_, l)| l.iter().any(|e| e.path == lib.path))?.0;
+        let root = self.cfg.destinations.get(&category)?;
+        let certain = self.series_certain(item, lib, &titles, tmdb_year).await;
+        tokio::task::block_in_place(|| {
+            replace::series(&replace::Series { source: &item.source, item_name: &item.nom, release: rel, show: &lib.path, root, category, certain })
+        })
+    }
+
+    /// La série du dossier est-elle sûrement celle qui arrive ? (titre identique, bonne année, pas d'homonyme)
+    async fn series_certain(&self, item: &Item, lib: &LibEntry, titles: &[&str], tmdb_year: Option<u16>) -> Result<(), String> {
+        let rel = &item.release;
+        if !titles.iter().any(|t| !t.is_empty() && norm::key(t) == norm::key(&lib.title)) {
+            return Err("le titre du dossier n'est pas strictement identique".into());
+        }
+        if let Some(y) = lib.year {
+            if (rel.year.is_some() || tmdb_year.is_some()) && rel.year != Some(y) && tmdb_year != Some(y) {
+                return Err("l'année du dossier est différente".into());
+            }
+            return Ok(());
+        }
+        if rel.year.is_some() {
+            return Ok(());
+        }
+        // Ni le dossier ni la release ne donnent l'année : on refuse s'il existe des séries du même titre (remakes).
+        let cands = if item.candidats.is_empty() {
+            self.tmdb.identify(rel).await.map_err(|_| "impossible de vérifier qu'il n'y a pas d'homonyme".to_string())?
+        } else {
+            item.candidats.clone()
+        };
+        let key = norm::key(&rel.title);
+        let same = cands.iter().filter(|c| c.media == Media::Tv && (norm::key(&c.title) == key || norm::key(&c.original_title) == key)).count();
+        if same > 1 {
+            return Err("plusieurs séries portent ce titre".into());
+        }
+        Ok(())
     }
 
     /// Film : nom et dossier calculés d'après le format choisi.
@@ -903,12 +990,154 @@ mod tests {
         }
         // (l'identification TMDB d'une intégrale n'est pas joignable en test : on appelle la comparaison directement)
         let nom = "Show.COMPLETE.MULTi.1080p-GRP".to_string();
-        let it = Item { source: root.clone(), entree: input.path.clone(), release: parser::parse(&nom), nom, reconnu: None, candidats: vec![], decision: Decision::Ignorer { raison: String::new() } };
+        let it = Item { source: root.clone(), entree: input.path.clone(), release: parser::parse(&nom), nom, reconnu: None, candidats: vec![], decision: Decision::Ignorer { raison: String::new() }, remplacement: None };
         let lib = pl.find_series(&["Show"], None).expect("série de la bibliothèque");
         let d = pl.partial_decision(&it, lib).expect("comparaison épisode par épisode");
         let Decision::Ranger { fichiers, .. } = &d else { panic!("{d:?}") };
         let mut noms: Vec<String> = fichiers.iter().map(|f| f.dst.strip_prefix(t.path().join("series")).unwrap().to_string_lossy().replace('\\', "/")).collect();
         noms.sort();
         assert_eq!(noms, vec!["Show (2020)/Season 1/Show.S01E04.mkv", "Show (2020)/Show.S02.1080p/Show.S02E01.mkv", "Show (2020)/Show.S02.1080p/Show.S02E02.mkv"]);
+    }
+
+    // ---------- remplacement par une meilleure qualité ----------
+
+    /// Films : deux bibliothèques (« anciens » et « recents »), une arrivée. Retourne (planner, arrivée, entrée).
+    fn labo_films(t: &Path, anciens: &[&str], arrivee: &[&str]) -> (Planner, PathBuf, Input) {
+        for f in anciens {
+            touch(&t.join("anciens").join(f), "vieux");
+        }
+        std::fs::create_dir_all(t.join("recents")).unwrap();
+        let arr = t.join("arrivee");
+        for f in arrivee {
+            touch(&arr.join(f), "tout nouveau");
+        }
+        let mut cfg = crate::web::default_config();
+        cfg.destinations.insert(Category::Film, t.join("recents"));
+        cfg.film_libraries = vec![t.join("anciens")];
+        cfg.data_dir = t.join("data");
+        let tmdb = Arc::new(Tmdb::new("x".into(), "fr-FR".into(), &cfg.data_dir).unwrap());
+        let planner = Planner::new(Arc::new(cfg), tmdb);
+        let input = Input { path: arr.clone(), mode: "auto".into(), action: "move".into(), settle_minutes: 0 };
+        (planner, arr, input)
+    }
+
+    /// Tous les fichiers (chemin relatif → contenu).
+    fn photo(root: &Path) -> BTreeMap<String, String> {
+        WalkDir::new(root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file() && !e.path().starts_with(root.join("data")))
+            .map(|e| (e.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read_to_string(e.path()).unwrap()))
+            .collect()
+    }
+
+    fn remplacer(item: &Item, only_auto: bool) -> Result<crate::exec::Entry, crate::exec::ExecError> {
+        let rep = item.remplacement.as_ref().expect("remplacement proposé");
+        let pairs: Vec<_> = rep.paires.iter().filter(|p| !only_auto || p.auto).collect();
+        let placements: Vec<_> = pairs.iter().flat_map(|p| p.placements.clone()).collect();
+        let retraits: Vec<_> = pairs.iter().flat_map(|p| p.retraits.clone()).collect();
+        crate::exec::execute_replace(&crate::exec::ReplaceRequest { nom: &item.nom, titre: "x", categorie: Some(rep.categorie), source: &item.source, ancre: &rep.ancre, vers: &rep.vers, placements: &placements, retraits: &retraits, action: crate::exec::Action::Move, method: crate::exec::Method::Copy, settle_minutes: 0 })
+    }
+
+    const NEUF: &str = "Film.2020.MULTi.1080p.WEB-GRP";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn film_remplace_puis_annule() {
+        let t = tempfile::tempdir().unwrap();
+        let (pl, arr, input) = labo_films(t.path(), &["Film.2020.FRENCH.720p.WEB-OLD.mkv", "Film.2020.FRENCH.720p.WEB-OLD.srt", "Autre.2019.mkv"], &[&format!("{NEUF}/{NEUF}.mkv")]);
+        let avant = photo(t.path());
+        let it = pl.plan_one(&input, &arr.join(NEUF)).await;
+        assert!(matches!(it.decision, Decision::Doublon { .. }), "{:?}", it.decision);
+        let rep = it.remplacement.as_ref().unwrap();
+        assert!(rep.paires[0].auto, "{}", rep.paires[0].motif);
+        let e = remplacer(&it, true).unwrap();
+        let apres = photo(t.path());
+        assert_eq!(apres.get(&format!("recents/{NEUF}/{NEUF}.mkv")).map(String::as_str), Some("tout nouveau"));
+        assert!(!apres.contains_key("anciens/Film.2020.FRENCH.720p.WEB-OLD.mkv"));
+        assert!(apres.contains_key("anciens/Autre.2019.mkv"), "les autres films ne bougent pas");
+        assert_eq!(e.remplaces.len(), 2, "la vidéo et son sous-titre sont à la corbeille");
+        assert!(e.remplaces.iter().all(|x| x.corbeille.exists() && x.corbeille.starts_with(t.path().join("anciens/.kesal-corbeille"))));
+        // la bibliothèque relue ne voit pas la corbeille
+        assert_eq!(MovieIndex::scan(&[t.path().join("anciens")]).entries.len(), 1);
+        crate::exec::undo(&e).unwrap();
+        assert_eq!(photo(t.path()), avant, "l'annulation remet tout exactement comme avant");
+        assert!(!t.path().join("anciens/.kesal-corbeille").exists() || std::fs::read_dir(t.path().join("anciens/.kesal-corbeille")).unwrap().next().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dossier_remplace_par_un_dossier_du_meme_nom() {
+        let t = tempfile::tempdir().unwrap();
+        let (pl, arr, input) = labo_films(t.path(), &[], &[&format!("{NEUF}/{NEUF}.mkv")]);
+        touch(&t.path().join(format!("recents/{NEUF}/Film.2020.FRENCH.720p.WEB.mkv")), "vieux");
+        let pl = Planner::new(pl.cfg.clone(), pl.tmdb.clone());
+        let avant = photo(t.path());
+        let it = pl.plan_one(&input, &arr.join(NEUF)).await;
+        let e = remplacer(&it, false).unwrap();
+        assert_eq!(photo(t.path()).get(&format!("recents/{NEUF}/{NEUF}.mkv")).map(String::as_str), Some("tout nouveau"));
+        crate::exec::undo(&e).unwrap();
+        assert_eq!(photo(t.path()), avant);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moins_bonne_qualite_jamais_seule_et_saga_jamais_touchee() {
+        let t = tempfile::tempdir().unwrap();
+        let (pl, arr, input) = labo_films(t.path(), &["Film.2020.MULTi.2160p.BluRay.mkv"], &[&format!("{NEUF}/{NEUF}.mkv")]);
+        let it = pl.plan_one(&input, &arr.join(NEUF)).await;
+        let p = &it.remplacement.as_ref().unwrap().paires[0];
+        assert!(!p.auto, "proposé à la main seulement : {}", p.motif);
+
+        let t = tempfile::tempdir().unwrap();
+        let (pl, arr, input) = labo_films(t.path(), &["Film (2020)/Film.2020.720p.mkv", "Film (2020)/Film.2.2022.720p.mkv"], &[&format!("{NEUF}/{NEUF}.mkv")]);
+        let it = pl.plan_one(&input, &arr.join(NEUF)).await;
+        assert!(it.remplacement.is_none(), "un dossier avec plusieurs films n'est jamais retiré");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn panne_en_cours_de_remplacement_tout_revient() {
+        let t = tempfile::tempdir().unwrap();
+        let (pl, arr, input) = labo_films(t.path(), &["Film.2020.FRENCH.720p.WEB-OLD.mkv"], &[&format!("{NEUF}/{NEUF}.mkv")]);
+        let it = pl.plan_one(&input, &arr.join(NEUF)).await;
+        // un fichier occupe la place du dossier de destination : la mise en place échoue APRÈS la mise à la corbeille
+        touch(&t.path().join(format!("recents/{NEUF}")), "gêneur");
+        let avant = photo(t.path());
+        assert!(remplacer(&it, false).is_err());
+        assert_eq!(photo(t.path()), avant);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn corbeille_videe_annulation_refusee() {
+        let t = tempfile::tempdir().unwrap();
+        let (pl, arr, input) = labo_films(t.path(), &["Film.2020.FRENCH.720p.WEB-OLD.mkv"], &[&format!("{NEUF}/{NEUF}.mkv")]);
+        let it = pl.plan_one(&input, &arr.join(NEUF)).await;
+        let e = remplacer(&it, true).unwrap();
+        let roots = [t.path().join("anciens")];
+        assert_eq!(crate::exec::purge_trash(&roots, 7 * 86400), 0, "pas avant 7 jours");
+        assert_eq!(crate::exec::purge_trash(&roots, 0), 1);
+        let avant = photo(t.path());
+        assert!(crate::exec::undo(&e).is_err());
+        assert_eq!(photo(t.path()), avant, "la nouvelle version reste en place");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn episodes_remplaces_un_par_un() {
+        let t = tempfile::tempdir().unwrap();
+        let (pl, arr, input) = labo(t.path(), "Show.S01.MULTi.2160p.WEB-GRP", &[]);
+        for e in 1..=2 {
+            touch(&arr.join(format!("Show.S01.MULTi.2160p.WEB-GRP/Show.S01E0{e}.MULTi.2160p.WEB-GRP.mkv")), "nouvelle version");
+        }
+        let avant = photo(t.path());
+        let it = pl.plan_one(&input, &arr.join("Show.S01.MULTi.2160p.WEB-GRP")).await;
+        assert!(matches!(it.decision, Decision::Doublon { .. }), "{:?}", it.decision);
+        let rep = it.remplacement.as_ref().unwrap();
+        assert_eq!(rep.paires.iter().map(|p| (p.libelle.as_str(), p.auto)).collect::<Vec<_>>(), vec![("S01E01", true), ("S01E02", true)], "{:?}", rep.paires);
+        let e = remplacer(&it, true).unwrap();
+        let apres = photo(t.path());
+        assert_eq!(apres.get("series/Show (2020)/Season 1/Show.S01E01.MULTi.2160p.WEB-GRP.mkv").map(String::as_str), Some("nouvelle version"));
+        assert!(!apres.contains_key("series/Show (2020)/Season 1/Show.S01E01.1080p.mkv"));
+        assert_eq!(apres.get("series/Show (2020)/Season 1/Show.S01E03.1080p.mkv").map(String::as_str), Some("ancien"), "l'épisode absent de l'arrivée reste");
+        // la bibliothèque relue ne compte pas la corbeille
+        assert_eq!(crate::library::scan_series(&t.path().join("series")).unwrap().len(), 1);
+        crate::exec::undo(&e).unwrap();
+        assert_eq!(photo(t.path()), avant);
     }
 }

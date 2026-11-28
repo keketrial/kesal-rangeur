@@ -9,7 +9,7 @@ Why? Sonarr and Radarr rely on TheTVDB, which often returns English titles. `kes
 ## What it does
 
 - Watches one or more **incoming folders** (Resilio Sync, torrent client…) and waits for transfers to finish.
-- Recognizes each movie or series with **TMDB**, picks the right folder (existing series, new season, category) and detects **duplicates**.
+- Recognizes each movie or series with **TMDB**, picks the right folder (existing series, new season, category) and detects **duplicates**. A **better quality** version can replace the old one (on demand, or by itself in Auto mode); the old one stays in a trash folder for 7 days.
 - **Three modes**, switchable at the top of the UI: Simulation (nothing is written), Manual (you validate each item) or Auto (files what is safe on its own).
 - **Copy** or **Move** per incoming folder. Instant copies on Btrfs/XFS (reflink).
 - When in doubt, the item goes to **To sort**: you choose, the app remembers.

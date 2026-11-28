@@ -9,7 +9,7 @@
 ## Qué hace
 
 - Vigila una o varias **carpetas de entrada** (Resilio Sync, cliente torrent…) y espera a que terminen las transferencias.
-- Reconoce cada película o serie con **TMDB**, elige la carpeta correcta (serie existente, nueva temporada, categoría) y detecta los **duplicados**.
+- Reconoce cada película o serie con **TMDB**, elige la carpeta correcta (serie existente, nueva temporada, categoría) y detecta los **duplicados**. Una versión de **mejor calidad** puede reemplazar a la antigua (a petición, o sola en modo Auto), que se guarda 7 días en una papelera.
 - **Tres modos**, que se cambian arriba en la interfaz: Simulación (no se escribe nada), Manual (validas cada elemento) o Auto (ordena solo lo seguro).
 - **Copiar** o **Mover** según la carpeta de entrada. Copia instantánea en Btrfs/XFS (reflink).
 - Si hay duda, el elemento va a **Por clasificar**: tú eliges y la app lo recuerda.
