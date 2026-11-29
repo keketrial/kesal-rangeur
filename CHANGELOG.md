@@ -1,5 +1,10 @@
 # Notes de version / Changelog
 
+## 0.1.6 — 29/11/2026
+
+**Correction**
+- Série déjà rangée par saisons (`S01`, `S02`, « Saison 1 »…) : avec les noms d'origine gardés, un nouvel épisode va maintenant dans **son dossier de saison** (créé au même format s'il manque), au lieu d'être posé en vrac dans le dossier de la série. Les séries en vrac ne changent pas.
+
 ## 0.1.5 — 28/11/2026
 
 **Nouveauté : remplacer un doublon par une meilleure qualité**

@@ -230,6 +230,46 @@ fn season_dir(show: &Path, season: u16) -> Option<PathBuf> {
     count.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.components().count().cmp(&a.0.components().count()))).map(|(p, _)| p)
 }
 
+/// Le sous-dossier de la série qui est le dossier de la saison `season` (« S03 », « Saison 3 »…), s'il existe déjà.
+fn existing_season_folder(show: &Path, season: u16) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(show)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .filter(|e| {
+            let r = parser::parse(&e.file_name().to_string_lossy());
+            r.title.is_empty() && r.seasons.as_slice() == [season]
+        })
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+/// Dossier de saison à utiliser dans une série déjà rangée par saisons : celui qui existe, sinon un nouveau au même
+/// format que les autres. `None` si la série n'a aucun dossier de saison (épisodes en vrac : on ne change rien).
+fn season_folder_for(show: &Path, season: u16) -> Option<PathBuf> {
+    existing_season_folder(show, season).or_else(|| {
+        let style = naming::detect_season_style(show)?;
+        Some(show.join(style.replace("{s00}", &format!("{season:02}")).replace("{s}", &season.to_string())))
+    })
+}
+
+/// Où poser un élément dans une série existante quand on conserve les noms. Si la série est rangée par saisons,
+/// il va dans son dossier de saison, pas en vrac à côté des dossiers.
+fn series_target(show: &Path, seasons: &[u16], season_pack: bool, name: &str) -> PathBuf {
+    let by_season = match seasons {
+        [s] => season_folder_for(show, *s),
+        _ => None,
+    };
+    match by_season {
+        // saison complète en dossier, saison encore absente : le dossier reçu devient le dossier de saison
+        Some(dir) if season_pack && !dir.exists() => dir,
+        Some(dir) => dir.join(name),
+        None => show.join(name),
+    }
+}
+
 /// Fichiers d'un élément (chemins relatifs et tailles). Un fichier seul donne son propre nom.
 pub fn list_files(source: &Path) -> Vec<(PathBuf, u64)> {
     if source.is_file() {
@@ -647,7 +687,8 @@ impl Planner {
             if known(*s, eps) {
                 continue;
             }
-            let existing = dirs.entry(*s).or_insert_with(|| season_dir(&lib.path, *s)).clone();
+            // le vrai dossier de saison d'abord, sinon là où sont déjà ses épisodes, sinon un nouveau dossier au même format
+            let existing = dirs.entry(*s).or_insert_with(|| existing_season_folder(&lib.path, *s).or_else(|| season_dir(&lib.path, *s)).or_else(|| season_folder_for(&lib.path, *s))).clone();
             let fname = p.file_name()?.to_os_string();
             let dst = match existing {
                 Some(d) => d.join(fname),
@@ -820,7 +861,8 @@ impl Planner {
                 if let Some(fmt) = self.cfg.naming.formats() {
                     return self.name_series(item, c, &fmt, lib.path.clone(), false, renum, Some(naming::detect_season_style(&lib.path)).flatten(), &props).await;
                 }
-                Decision::Ranger { vers: lib.path.join(&final_name), nouveau_dossier: false, renumerotation: renum, renommages, fichiers: vec![] }
+                let vers = series_target(&lib.path, &seasons, rel.episodes.is_empty() && item.source.is_dir(), &final_name);
+                Decision::Ranger { vers, nouveau_dossier: false, renumerotation: renum, renommages, fichiers: vec![] }
             }
             None => {
                 let Some(dest_root) = dest_root else { return no_dest() };
@@ -996,7 +1038,47 @@ mod tests {
         let Decision::Ranger { fichiers, .. } = &d else { panic!("{d:?}") };
         let mut noms: Vec<String> = fichiers.iter().map(|f| f.dst.strip_prefix(t.path().join("series")).unwrap().to_string_lossy().replace('\\', "/")).collect();
         noms.sort();
-        assert_eq!(noms, vec!["Show (2020)/Season 1/Show.S01E04.mkv", "Show (2020)/Show.S02.1080p/Show.S02E01.mkv", "Show (2020)/Show.S02.1080p/Show.S02E02.mkv"]);
+        assert_eq!(noms, vec!["Show (2020)/Season 1/Show.S01E04.mkv", "Show (2020)/Season 2/Show.S02E01.mkv", "Show (2020)/Season 2/Show.S02E02.mkv"]);
+    }
+
+    #[test]
+    fn serie_rangee_par_saisons_le_nouvel_episode_va_dans_son_dossier() {
+        let t = tempfile::tempdir().unwrap();
+        let show = t.path().join("frenchie shore");
+        touch(&show.join("S01/Show.S01E01.mkv"), "x");
+        touch(&show.join("S02/Show.S02E01.FW/Show.S02E01.FW.mkv"), "x");
+        // des épisodes déjà posés en vrac ne changent rien
+        touch(&show.join("Show.S03E01.mkv"), "x");
+        assert_eq!(series_target(&show, &[3], false, "Show.S03E03.mkv"), show.join("S03/Show.S03E03.mkv"));
+        // le dossier de saison existant, pas le dossier de release d'un autre épisode
+        assert_eq!(series_target(&show, &[2], false, "Show.S02E02.mkv"), show.join("S02/Show.S02E02.mkv"));
+        // saison complète : le dossier reçu devient « S03 » ; si « S03 » existe déjà, il va dedans
+        assert_eq!(series_target(&show, &[3], true, "Show.S03.GRP"), show.join("S03"));
+        std::fs::create_dir(show.join("S03")).unwrap();
+        assert_eq!(series_target(&show, &[3], true, "Show.S03.GRP"), show.join("S03/Show.S03.GRP"));
+        // autre style de nom
+        let autre = t.path().join("autre");
+        touch(&autre.join("Saison 1/Autre.S01E01.mkv"), "x");
+        assert_eq!(series_target(&autre, &[2], false, "Autre.S02E01.mkv"), autre.join("Saison 2/Autre.S02E01.mkv"));
+        // série en vrac : on ne change rien ; plusieurs saisons : non plus
+        let vrac = t.path().join("vrac");
+        touch(&vrac.join("Vrac.S01E01.mkv"), "x");
+        assert_eq!(series_target(&vrac, &[1], false, "Vrac.S01E02.mkv"), vrac.join("Vrac.S01E02.mkv"));
+        assert_eq!(series_target(&show, &[1, 2], true, "Show.S01-S02"), show.join("Show.S01-S02"));
+    }
+
+    #[test]
+    fn rangement_dans_un_dossier_de_saison_encore_absent() {
+        let t = tempfile::tempdir().unwrap();
+        let show = t.path().join("series/Show");
+        touch(&show.join("S01/Show.S01E01.mkv"), "ancien");
+        let src = t.path().join("arrivee/Show.S03E03.mkv");
+        touch(&src, "nouveau");
+        let vers = series_target(&show, &[3], false, "Show.S03E03.mkv");
+        let r = crate::exec::execute(&crate::exec::Request { nom: "x", titre: "Show", categorie: Some(Category::Serie), source: &src, vers: &vers, renommages: &[], action: crate::exec::Action::Move, method: crate::exec::Method::Copy, settle_minutes: 0, plan: &[] });
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(std::fs::read_to_string(show.join("S03/Show.S03E03.mkv")).unwrap(), "nouveau");
+        assert!(!src.exists());
     }
 
     // ---------- remplacement par une meilleure qualité ----------
