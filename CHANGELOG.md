@@ -1,5 +1,10 @@
 # Notes de version / Changelog
 
+## 0.1.8 — 02/12/2026
+
+**Amélioration**
+- **Changer la destination d'une saison la change pour toute la série.** Quand tu choisis une destination (ou une fiche) pour une saison, les autres saisons de la même série déjà en attente prennent tout de suite le même choix, sans avoir à les refaire une par une. Les saisons qui arriveront plus tard aussi. Une autre série n'est pas touchée.
+
 ## 0.1.7 — 01/12/2026
 
 **Correction**

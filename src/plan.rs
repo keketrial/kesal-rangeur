@@ -394,6 +394,16 @@ impl Planner {
         if ch.media == Media::Tv && rel.seasons.len() == 1 {
             m.insert(series_key(rel), ch.clone()); // la prochaine saison de cette série ne redemandera pas
         }
+        // Même fiche, nouvelle destination : les choix déjà faits saison par saison pour cette série suivent, sinon l'un d'eux
+        // garderait l'ancienne destination.
+        if let (Media::Tv, Some(cat)) = (ch.media, ch.category) {
+            let prefix = format!("{}|{}|tv:S", norm::key(&rel.title), rel.year.map(|y| y.to_string()).unwrap_or_default());
+            for (k, v) in m.iter_mut() {
+                if k.starts_with(&prefix) && v.media == Media::Tv && v.id == ch.id {
+                    v.category = Some(cat);
+                }
+            }
+        }
         m.insert(choice_key(rel), ch);
         if let Ok(t) = serde_json::to_string_pretty(&*m) {
             let _ = std::fs::create_dir_all(&self.cfg.data_dir);
@@ -1039,6 +1049,25 @@ mod tests {
         let mut noms: Vec<String> = fichiers.iter().map(|f| f.dst.strip_prefix(t.path().join("series")).unwrap().to_string_lossy().replace('\\', "/")).collect();
         noms.sort();
         assert_eq!(noms, vec!["Show (2020)/Season 1/Show.S01E04.mkv", "Show (2020)/Season 2/Show.S02E01.mkv", "Show (2020)/Season 2/Show.S02E02.mkv"]);
+    }
+
+    #[test]
+    fn changer_la_destination_d_une_saison_change_celle_des_autres_saisons_de_la_serie() {
+        let t = tempfile::tempdir().unwrap();
+        let mut cfg = crate::web::default_config();
+        cfg.data_dir = t.path().join("data");
+        let tmdb = Arc::new(Tmdb::new("x".into(), "fr-FR".into(), &cfg.data_dir).unwrap());
+        let pl = Planner::new(Arc::new(cfg), tmdb);
+        let rel = |n: &str| parser::parse(n);
+        let (s6, s13, s14) = (rel("Family.Guy.S06.MULTi.1080p.WEB.H264-FW"), rel("Family.Guy.S13.MULTi.1080p.WEB.H264-FW"), rel("Family.Guy.S14.MULTi.1080p.WEB.H264-FW"));
+        let autre = rel("Autre.Show.S01.MULTi.1080p-FW");
+        pl.set_choice(&s6, Choice { media: Media::Tv, id: 1434, category: Some(Category::DessinAnime) });
+        pl.set_choice(&autre, Choice { media: Media::Tv, id: 99, category: Some(Category::DessinAnime) });
+        pl.set_choice(&s13, Choice { media: Media::Tv, id: 1434, category: Some(Category::Serie) });
+        let m = pl.choices.lock().unwrap();
+        assert_eq!(m[&choice_key(&s6)].category, Some(Category::Serie), "la saison 6, choisie avant, suit");
+        assert_eq!(m[&series_key(&s14)].category, Some(Category::Serie), "les saisons à venir aussi");
+        assert_eq!(m[&choice_key(&autre)].category, Some(Category::DessinAnime), "une autre série ne bouge pas");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::exec::{self, Action, Entry, History};
 use crate::naming::{self, Naming};
 use crate::notify;
 use crate::library::LibEntry;
-use crate::plan::{Choice, Decision, Item, Planner};
+use crate::plan::{self, Choice, Decision, Item, Planner};
 use crate::tmdb::{Candidate, Media, Tmdb};
 use crate::{norm, parser};
 use axum::extract::{ConnectInfo, Query, Request, State};
@@ -402,9 +402,33 @@ async fn api_choice(State(st): State<S>, Json(req): Json<ChoiceReq>) -> R<Value>
     drop(cfg);
     let item = planner.plan_one(&input, &source).await;
     st.log("info", format!("Choix retenu pour « {} » : fiche TMDB {}", req.nom, req.tmdb_id));
+    // Les autres saisons de la même série, déjà en attente, prennent tout de suite le même choix.
+    let key = plan::series_key(&release);
+    let siblings: Vec<(String, PathBuf, PathBuf)> = if req.media == Media::Tv && release.is_series_like() {
+        st.items.read().await.iter().filter(|i| i.nom != req.nom && plan::series_key(&i.release) == key).map(|i| (i.nom.clone(), i.source.clone(), i.entree.clone())).collect()
+    } else {
+        vec![]
+    };
+    let mut replanned = Vec::new();
+    for (nom, source, entree) in siblings {
+        let cfg = st.cfg.read().await;
+        let Some(input) = cfg.inputs.iter().find(|i| i.path == entree).cloned() else { continue };
+        drop(cfg);
+        replanned.push((nom, planner.plan_one(&input, &source).await));
+    }
     let mut items = st.items.write().await;
     if let Some(slot) = items.iter_mut().find(|i| i.nom == req.nom) {
         *slot = item.clone();
+    }
+    let n = replanned.len();
+    for (nom, it) in replanned {
+        if let Some(slot) = items.iter_mut().find(|i| i.nom == nom) {
+            *slot = it;
+        }
+    }
+    drop(items);
+    if n > 0 {
+        st.log("info", format!("Même choix appliqué aux {n} autre(s) saison(s) de cette série en attente"));
     }
     Ok(Json(json!({ "item": item })))
 }
