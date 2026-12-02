@@ -898,13 +898,22 @@ async fn run_one(st: &S, it: &Item, test: bool) {
     st.history.add(Entry { id: format!("e-{}", exec::unique_id()), t: now(), nom: it.nom.clone(), titre, categorie: cat, action: Action::from_str(&input.action), vers: vers.clone(), fichiers: vec![], dossiers_crees: vec![], taille_totale: 0, plan: false, remplaces: vec![], statut: "erreur".into(), motif: last_err });
 }
 
+/// Dossier de destination configuré (et sa catégorie) qui contient `path`.
+fn destination_of(cfg: &Config, path: &Path) -> Option<(Category, PathBuf)> {
+    cfg.destinations.iter().filter(|(_, root)| path.starts_with(root)).max_by_key(|(_, root)| root.components().count()).map(|(c, r)| (*c, r.clone()))
+}
+
 async fn after_success(st: &S, cfg: &Config, it: &Item, cat: Option<Category>) {
     let sec = Secrets::load(&cfg.data_dir);
-    if let Some(cat) = cat {
-        if let Some(root) = cfg.destinations.get(&cat) {
-            for (ok, msg) in notify::refresh(cfg, &sec, cat, root).await {
-                st.log(if ok { "info" } else { "erreur" }, msg);
-            }
+    // La bibliothèque à actualiser est celle du dossier où le fichier est vraiment arrivé (une série déjà rangée dans
+    // « series » alors que TMDB la classe en téléréalité y reste), pas forcément celle de la catégorie reconnue.
+    let arrivee = match &it.decision {
+        Decision::Ranger { vers, .. } => destination_of(cfg, vers),
+        _ => None,
+    };
+    if let Some((cat, root)) = arrivee.or_else(|| cat.and_then(|c| cfg.destinations.get(&c).map(|r| (c, r.clone())))) {
+        for (ok, msg) in notify::refresh(cfg, &sec, cat, &root).await {
+            st.log(if ok { "info" } else { "erreur" }, msg);
         }
     }
     let titre = it.reconnu.as_ref().map(|r| r.titre.as_str()).unwrap_or(&it.nom);
@@ -1170,6 +1179,19 @@ async fn sweep_loop(st: S) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bibliotheque_actualisee_est_celle_du_dossier_d_arrivee() {
+        let mut cfg = default_config();
+        cfg.destinations.insert(Category::Serie, PathBuf::from("/vod/series"));
+        cfg.destinations.insert(Category::Telerealite, PathBuf::from("/vod/telerealite"));
+        // une série de téléréalité déjà rangée dans « series » : on actualise « series », pas « telerealite »
+        let (cat, root) = destination_of(&cfg, Path::new("/vod/series/frenchie shore/S03/Frenchie.Shore.S03E03.mkv")).unwrap();
+        assert_eq!((cat, root), (Category::Serie, PathBuf::from("/vod/series")));
+        let (cat, _) = destination_of(&cfg, Path::new("/vod/telerealite/Autre/x.mkv")).unwrap();
+        assert_eq!(cat, Category::Telerealite);
+        assert!(destination_of(&cfg, Path::new("/ailleurs/x.mkv")).is_none());
+    }
 
     #[test]
     fn hotes_autorises() {

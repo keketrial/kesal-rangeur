@@ -1,5 +1,10 @@
 # Notes de version / Changelog
 
+## 0.1.7 — 01/12/2026
+
+**Correction**
+- **Plex/Jellyfin** : après un rangement, c'est la bibliothèque du dossier où le fichier est réellement arrivé qui est actualisée (avant, celle de la catégorie reconnue : une série de téléréalité déjà rangée dans « series » n'apparaissait pas dans Plex).
+
 ## 0.1.6 — 29/11/2026
 
 **Correction**
