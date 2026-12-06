@@ -36,6 +36,9 @@
   <li><b>Remplacer par une meilleure qualité</b> : sur un doublon, comparez les deux versions puis cliquez sur <b>Remplacer</b> (mode Manuel ou Auto). En <b>Auto</b>, c'est fait seul uniquement si la nouvelle est <i>sûrement</i> meilleure : résolution plus haute (ou meilleure source), résolution connue des deux côtés, aucune langue perdue, pas de version filmée en salle, fichier pas deux fois plus petit, titre et année sûrs. La qualité est lue <b>dans les noms</b> : l'appli n'ouvre pas les vidéos. L'ancienne version part dans le dossier caché <code>.kesal-corbeille</code>, vidé après <b>7 jours</b> ; jusque-là, l'Historique permet d'annuler. La place n'est libérée qu'au vidage. Les épisodes sont remplacés un par un, les films contenus dans un même dossier (saga) ne sont jamais touchés. Indisponible avec le nommage personnalisé.</li>
 </ul>
 
+<h3 id="masquer">Garder les fichiers sources (partage) sans les revoir</h3>
+<p>Avec l'action <b>Copier</b>, l'original reste dans le dossier d'arrivée : c'est ce qu'il faut pour continuer à <b>partager le torrent</b> avec qBittorrent. L'action <b>Déplacer</b> supprime au contraire l'original après avoir vérifié la copie. Pour que ce qui est déjà rangé ne revienne pas à chaque analyse (comme « Doublon »), cochez <b>« Ne plus afficher ce qui est déjà rangé »</b> sur le dossier d'arrivée (coché par défaut). L'élément reste dans l'Historique ; il revient si vous annulez le rangement ou si la copie disparaît de la bibliothèque. L'appli ne supprime jamais l'original en mode Copier.</p>
+
 <h3 id="methode">Méthode de copie</h3>
 <p><b>Automatique</b> : reflink (instantané, sans place en plus, Btrfs/XFS), sinon lien physique (même volume), sinon copie normale. Avec Docker, utilisez <b>un seul montage</b> pour tout.</p>
 

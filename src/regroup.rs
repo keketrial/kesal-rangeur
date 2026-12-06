@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn arbre_avec_noms_exacts() {
-        let g = groupe(Path::new("/mnt/nas/series"), &["Your.Friends.and.Neighbors.S01.MULTi.1080p.WEB.H265-FW"]);
+        let g = groupe(Path::new("/nonexistent-test-root/series"), &["Your.Friends.and.Neighbors.S01.MULTi.1080p.WEB.H265-FW"]);
         let a = arbre(&g);
         assert!(a.contains("Vrais voisins, faux amis (2025)/") && a.contains("(nouveau dossier)"));
         assert!(a.contains("Your.Friends.and.Neighbors.S01.MULTi.1080p.WEB.H265-FW/"));

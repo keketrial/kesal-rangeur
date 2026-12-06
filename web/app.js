@@ -23,7 +23,8 @@ const TIPS = {
   langue: "Langue des titres (fr-FR, es-ES…). TMDB renvoie l'original s'il n'a pas de traduction.",
   arrivee: "Dossier où arrivent vos téléchargements (Resilio, torrent…). Vous pouvez en ajouter plusieurs.",
   modes: "Automatique : l'appli devine la catégorie. « Tout va dans… » : tout ce dossier part dans une destination fixe.",
-  action: "Copier : l'original reste (conseillé avec Resilio). Déplacer : l'original disparaît après vérification de la copie.",
+  action: "Copier : l'original reste dans ce dossier (pour continuer à le partager avec qBittorrent ou Resilio). Déplacer : l'original est supprimé de ce dossier après vérification de la copie.",
+  masquer: "Un élément que l'appli a déjà rangé n'est plus affiché à chaque analyse, même si l'original est resté dans ce dossier (action Copier). Il reste visible dans l'Historique, et revient si le rangement est annulé ou si la copie disparaît de la bibliothèque.",
   calme: "Un élément n'est rangé que si aucun fichier temporaire n'est présent et si rien de nouveau n'est arrivé depuis ce nombre de minutes.",
   destinations: "Un dossier par catégorie. Une série existante reçoit la nouvelle saison ; sinon un dossier est créé.",
   regles: "Forcer la catégorie d'un titre (ex. « Pékin Express » → télé). Prioritaire sur TMDB.",
@@ -599,7 +600,7 @@ async function vSettings(v) {
   };
   ["n_preset", "n_movie", "n_episode", "n_season", "n_series"].forEach((id) => $("#" + id).addEventListener("input", () => { clearTimeout(npT); npT = setTimeout(nPrev, 200); }));
   nPrev();
-  $("#addInput").onclick = () => { collect(); s.inputs.push({ path: "", mode: "auto", action: "copy", settle_minutes: 30 }); drawInputs(); };
+  $("#addInput").onclick = () => { collect(); s.inputs.push({ path: "", mode: "auto", action: "copy", settle_minutes: 30, masquer_ranges: true }); drawInputs(); };
   $("#addFilmLib").onclick = () => { collect(); s.film_libraries.push(""); drawFilmLibs(); };
   $("#addRule").onclick = () => { collect(); s.rules.push({ title: "", category: "telerealite" }); drawRules(); };
   v.querySelectorAll("[data-pickdest]").forEach((b) => b.onclick = async () => {
@@ -624,7 +625,8 @@ function drawInputs() {
     <label class="field"><span>Dossier</span><div class="inline"><input data-k="path" value="${esc(i.path)}"><button class="btn small" data-b="path" type="button">${t("browse")}</button><button class="btn small danger" data-b="del" type="button">${t("remove")}</button></div></label>
     <div class="three"><label class="field"><span>Mode ${helpBtn("modes")}</span><select data-k="mode"><option value="auto">${t("mode_auto")}</option>${CATS.map((c) => `<option value="${c}" ${i.mode === c ? "selected" : ""}>Tout va dans : ${catName(c)}</option>`).join("")}</select></label>
       <label class="field"><span>Action ${helpBtn("action")}</span><select data-k="action"><option value="copy" ${i.action === "copy" ? "selected" : ""}>${t("act_copy")}</option><option value="move" ${i.action === "move" ? "selected" : ""}>${t("act_move")}</option></select></label>
-      <label class="field"><span>Attendre avant de ranger (min) ${helpBtn("calme")}</span><input data-k="settle_minutes" type="number" min="0" value="${i.settle_minutes}"></label></div></div>`).join("") : `<p class="muted">Aucun dossier d'arrivée.</p>`;
+      <label class="field"><span>Attendre avant de ranger (min) ${helpBtn("calme")}</span><input data-k="settle_minutes" type="number" min="0" value="${i.settle_minutes}"></label></div>
+    <label class="field" style="display:flex;gap:10px;align-items:center"><input data-k="masquer_ranges" type="checkbox" style="width:auto;min-height:0" ${i.masquer_ranges === false ? "" : "checked"}><span>Ne plus afficher ce qui est déjà rangé ${helpBtn("masquer")}</span></label></div>`).join("") : `<p class="muted">Aucun dossier d'arrivée.</p>`;
   $("#inputs").querySelectorAll(".input-block").forEach((blk) => {
     const n = +blk.dataset.n;
     blk.querySelector('[data-b="path"]').onclick = async () => { const el = blk.querySelector('[data-k="path"]'); const p = await pickFolder(el.value, "Dossier d'arrivée"); if (p) el.value = p; };
@@ -650,7 +652,8 @@ function collect() {
   s.language = $("#s_lang").value;
   s.inputs = [...document.querySelectorAll("#inputs .input-block")].map((b) => ({
     path: b.querySelector('[data-k="path"]').value.trim(), mode: b.querySelector('[data-k="mode"]').value,
-    action: b.querySelector('[data-k="action"]').value, settle_minutes: Math.max(0, +b.querySelector('[data-k="settle_minutes"]').value || 0) }));
+    action: b.querySelector('[data-k="action"]').value, settle_minutes: Math.max(0, +b.querySelector('[data-k="settle_minutes"]').value || 0),
+    masquer_ranges: b.querySelector('[data-k="masquer_ranges"]').checked }));
   s.destinations = {};
   document.querySelectorAll("[data-dest]").forEach((i) => { if (i.value.trim()) s.destinations[i.dataset.dest] = i.value.trim(); });
   s.film_libraries = [...document.querySelectorAll('#filmlibs [data-k="film"]')].map((i) => i.value.trim()).filter(Boolean);

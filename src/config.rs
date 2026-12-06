@@ -40,6 +40,10 @@ pub struct Input {
     /// Minutes sans changement avant de ranger.
     #[serde(default = "d_settle")]
     pub settle_minutes: u64,
+    /// Ne plus afficher ce que l'appli a déjà rangé (utile avec « Copier » : les fichiers restent dans ce dossier,
+    /// par exemple pour continuer à les partager avec qBittorrent, sans revenir dans la liste à chaque analyse).
+    #[serde(default = "d_true")]
+    pub masquer_ranges: bool,
 }
 fn d_auto() -> String {
     "auto".into()

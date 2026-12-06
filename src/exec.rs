@@ -159,6 +159,16 @@ fn try_reflink(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Copie le contenu seul, sans recopier les droits du fichier. `fs::copy` termine par un `chmod` que certains partages
+/// réseau (SMB monté avec `uid=`/`file_mode=`) refusent (« Operation not permitted »), même si l'écriture est permise.
+fn copy_content(src: &Path, dst: &Path) -> io::Result<u64> {
+    let mut r = fs::File::open(src)?;
+    let mut w = fs::OpenOptions::new().write(true).create(true).truncate(true).open(dst)?;
+    let n = io::copy(&mut r, &mut w)?;
+    w.sync_all().ok();
+    Ok(n)
+}
+
 /// Copie un fichier avec la meilleure méthode disponible. Renvoie la méthode employée.
 pub fn place_file(src: &Path, dst: &Path, pref: Method) -> Result<&'static str, ExecError> {
     let order: &[Method] = match pref {
@@ -171,7 +181,7 @@ pub fn place_file(src: &Path, dst: &Path, pref: Method) -> Result<&'static str, 
         let res = match m {
             Method::Reflink => try_reflink(src, dst).map(|_| "reflink"),
             Method::Hardlink => fs::hard_link(src, dst).map(|_| "lien physique"),
-            _ => fs::copy(src, dst).map(|_| "copie"),
+            _ => copy_content(src, dst).map(|_| "copie"),
         };
         match res {
             Ok(name) => {

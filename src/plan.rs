@@ -1048,7 +1048,7 @@ mod tests {
         cfg.data_dir = t.join("data");
         let tmdb = Arc::new(Tmdb::new("x".into(), "fr-FR".into(), &cfg.data_dir).unwrap());
         let planner = Planner::new(Arc::new(cfg), tmdb);
-        let input = Input { path: arr.clone(), mode: "auto".into(), action: "move".into(), settle_minutes: 0 };
+        let input = Input { path: arr.clone(), mode: "auto".into(), action: "move".into(), settle_minutes: 0, masquer_ranges: true };
         (planner, arr, input)
     }
 
@@ -1222,7 +1222,7 @@ mod tests {
         cfg.data_dir = t.join("data");
         let tmdb = Arc::new(Tmdb::new("x".into(), "fr-FR".into(), &cfg.data_dir).unwrap());
         let planner = Planner::new(Arc::new(cfg), tmdb);
-        let input = Input { path: arr.clone(), mode: "auto".into(), action: "move".into(), settle_minutes: 0 };
+        let input = Input { path: arr.clone(), mode: "auto".into(), action: "move".into(), settle_minutes: 0, masquer_ranges: true };
         (planner, arr, input)
     }
 

@@ -1,5 +1,16 @@
 # Notes de version / Changelog
 
+## 0.1.10 — 06/12/2026
+
+**Nouveauté : garder les fichiers sources sans les revoir**
+- Nouvelle case **« Ne plus afficher ce qui est déjà rangé »** sur chaque dossier d'arrivée (cochée par défaut). Avec l'action **Copier**, les fichiers restent dans le dossier de téléchargement (pour continuer à les partager avec qBittorrent), mais ce que l'appli a déjà rangé ne revient plus dans la liste à chaque analyse. L'élément reste dans l'Historique ; il réapparaît si le rangement est annulé ou si la copie disparaît de la bibliothèque.
+- Pour supprimer l'original une fois rangé, l'action **Déplacer** existe toujours (la copie est vérifiée avant de supprimer). En **Copier**, l'appli ne supprime rien.
+
+**Correction**
+- **Un torrent terminé n'attend plus pour rien.** Quand qBittorrent annonçait un téléchargement fini, la liste le proposait tout de suite, mais le bouton « Ranger » réclamait encore le délai de calme (« pas prêt : modifié récemment »). Le rangement ne réclame plus de délai pour un torrent terminé.
+- **Un film déjà rangé ne reste plus dans la liste.** Un film posé à plat dans une destination (dessin animé, films…) n'était pas reconnu comme déjà rangé : il restait affiché et un second clic donnait « la destination existe déjà ». Il disparaît maintenant dès que son rangement est dans l'Historique et que le fichier est en bibliothèque.
+- **Copie vers un partage réseau (SMB/CIFS).** La copie normale recopiait aussi les droits du fichier, ce que certains montages refusent (« accès refusé » alors que l'écriture est permise). Seul le contenu est maintenant copié.
+
 ## 0.1.9 — 06/12/2026
 
 **Correction**

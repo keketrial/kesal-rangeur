@@ -267,6 +267,8 @@ async fn run_scan(st: S) {
     .await;
     match result {
         Ok((planner, items)) => {
+            let cfg_now = st.cfg.read().await.clone();
+            let items = hide_ranged(&cfg_now, &st.history.all(), items);
             let n = items.len();
             *st.planner.write().await = Some(planner);
             *st.items.write().await = items;
@@ -294,6 +296,27 @@ async fn run_scan(st: S) {
             st.log("erreur", e);
         }
     }
+}
+
+/// Retire de la liste ce que l'appli a déjà rangé (si le dossier d'arrivée le demande) : l'original reste en place
+/// (copie, partage qBittorrent…), mais il n'est plus proposé à chaque analyse. Si la copie rangée a disparu de la
+/// bibliothèque, ou si le rangement a été annulé, l'élément revient.
+pub fn hide_ranged(cfg: &Config, hist: &[Entry], items: Vec<Item>) -> Vec<Item> {
+    items
+        .into_iter()
+        .filter(|it| {
+            let masque = cfg.inputs.iter().find(|i| i.path == it.entree).map_or(false, |i| i.masquer_ranges);
+            let fait = |vers: Option<&PathBuf>| hist.iter().any(|e| e.statut == "fait" && e.nom == it.nom && e.vers.exists() && vers.map_or(true, |v| &e.vers == v));
+            // Doublon / Fait : l'appli sait que c'est déjà en bibliothèque. Ranger : un film posé à plat dans une destination
+            // (ex. dessin animé) n'est pas toujours reconnu comme doublon ; on regarde alors si CE rangement est déjà fait.
+            let range = match &it.decision {
+                Decision::Doublon { .. } | Decision::Fait { .. } => fait(None),
+                Decision::Ranger { vers, .. } => fait(Some(vers)),
+                _ => false,
+            };
+            !(masque && range)
+        })
+        .collect()
 }
 
 async fn api_plan(State(st): State<S>) -> R<Value> {
@@ -854,7 +877,7 @@ async fn replace_locked(st: &S, nom: &str, auto: bool) {
     let titre = it.reconnu.as_ref().map(|r| r.titre.clone()).unwrap_or_else(|| it.release.title.clone());
     let cat = rep.categorie;
     let action = Action::from_str(&input.action);
-    let (src, ancre, vers, nom2, titre2, method, settle) = (it.source.clone(), rep.ancre.clone(), rep.vers.clone(), it.nom.clone(), titre.clone(), cfg.copy_method, input.settle_minutes);
+    let (src, ancre, vers, nom2, titre2, method, settle) = (it.source.clone(), rep.ancre.clone(), rep.vers.clone(), it.nom.clone(), titre.clone(), cfg.copy_method, if it.termine { 0 } else { input.settle_minutes });
     let res = tokio::task::spawn_blocking(move || {
         exec::execute_replace(&exec::ReplaceRequest { nom: &nom2, titre: &titre2, categorie: Some(cat), source: &src, ancre: &ancre, vers: &vers, placements: &placements, retraits: &retraits, action, method, settle_minutes: settle })
     })
@@ -943,7 +966,7 @@ async fn run_one(st: &S, it: &Item, test: bool) {
             tokio::time::sleep(std::time::Duration::from_secs(*d)).await;
         }
         let plan2 = plan.clone();
-        let (src, dst, ren, nom, titre2, action, method, settle) = (it.source.clone(), vers.clone(), renommages.clone(), it.nom.clone(), titre.clone(), Action::from_str(&input.action), cfg.copy_method, input.settle_minutes);
+        let (src, dst, ren, nom, titre2, action, method, settle) = (it.source.clone(), vers.clone(), renommages.clone(), it.nom.clone(), titre.clone(), Action::from_str(&input.action), cfg.copy_method, if it.termine { 0 } else { input.settle_minutes });
         let res = tokio::task::spawn_blocking(move || {
             exec::execute(&exec::Request { nom: &nom, titre: &titre2, categorie: cat, source: &src, vers: &dst, renommages: &ren, action, method, settle_minutes: settle, plan: &plan2 })
         })
@@ -1425,5 +1448,54 @@ mod tests {
         assert!(!basic_password_ok(Some("Basic !!!"), "secret"));
         assert_eq!(b64_decode("YWJj").unwrap(), b"abc");
         assert_eq!(b64_decode("YWI=").unwrap(), b"ab");
+    }
+}
+
+#[cfg(test)]
+mod tests_masquer {
+    use super::*;
+
+    fn item(nom: &str, entree: &Path, d: Decision) -> Item {
+        Item { source: entree.join(nom), entree: entree.to_path_buf(), nom: nom.into(), release: crate::parser::parse(nom), reconnu: None, candidats: vec![], decision: d, remplacement: None, termine: false }
+    }
+    fn entree(nom: &str, vers: &Path, statut: &str) -> Entry {
+        Entry { id: "e".into(), t: 0, nom: nom.into(), titre: nom.into(), categorie: None, action: exec::Action::Copy, vers: vers.to_path_buf(), fichiers: vec![], dossiers_crees: vec![], taille_totale: 0, plan: false, remplaces: vec![], statut: statut.into(), motif: String::new() }
+    }
+
+    #[test]
+    fn ce_qui_est_deja_range_n_est_plus_affiche() {
+        let t = tempfile::tempdir().unwrap();
+        let arr = t.path().join("Torrents");
+        let range = t.path().join("series/Show (2020)/Show.S01");
+        std::fs::create_dir_all(&range).unwrap();
+        let mut cfg = default_config();
+        cfg.inputs = vec![crate::config::Input { path: arr.clone(), mode: "auto".into(), action: "copy".into(), settle_minutes: 5, masquer_ranges: true }];
+        let dbl = || Decision::Doublon { existant: range.clone(), raison: "déjà présent".into() };
+        let hist = vec![entree("Show.S01", &range, "fait"), entree("Annule.S01", &range, "annule"), entree("Perdu.S01", &t.path().join("n-existe-plus"), "fait")];
+        let items = vec![item("Show.S01", &arr, dbl()), item("Annule.S01", &arr, dbl()), item("Perdu.S01", &arr, dbl()), item("Autre.S01", &arr, dbl()), item("Show.S01", &arr, Decision::Attendre { raison: "x".into() })];
+        let reste: Vec<(String, bool)> = hide_ranged(&cfg, &hist, items).iter().map(|i| (i.nom.clone(), matches!(i.decision, Decision::Doublon { .. }))).collect();
+        assert_eq!(reste.len(), 4, "seul le doublon déjà rangé par l'appli disparaît : {reste:?}");
+        assert!(!reste.iter().any(|(n, d)| n == "Show.S01" && *d));
+        // option décochée : tout reste affiché
+        cfg.inputs[0].masquer_ranges = false;
+        let items = vec![item("Show.S01", &arr, dbl())];
+        assert_eq!(hide_ranged(&cfg, &hist, items).len(), 1);
+    }
+
+    #[test]
+    fn un_film_a_plat_deja_range_n_est_plus_propose() {
+        let t = tempfile::tempdir().unwrap();
+        let arr = t.path().join("Torrents");
+        let vers = t.path().join("dessin_anime/Jumpers.mkv");
+        std::fs::create_dir_all(vers.parent().unwrap()).unwrap();
+        std::fs::write(&vers, b"x").unwrap();
+        let mut cfg = default_config();
+        cfg.inputs = vec![crate::config::Input { path: arr.clone(), mode: "auto".into(), action: "copy".into(), settle_minutes: 5, masquer_ranges: true }];
+        let ranger = |v: &Path| Decision::Ranger { vers: v.to_path_buf(), nouveau_dossier: false, renumerotation: None, renommages: vec![], fichiers: vec![] };
+        let hist = vec![entree("Jumpers.mkv", &vers, "fait")];
+        assert!(hide_ranged(&cfg, &hist, vec![item("Jumpers.mkv", &arr, ranger(&vers))]).is_empty());
+        // même nom mais autre destination (autre bibliothèque) : reste proposé
+        let ailleurs = t.path().join("film_recent/Jumpers.mkv");
+        assert_eq!(hide_ranged(&cfg, &hist, vec![item("Jumpers.mkv", &arr, ranger(&ailleurs))]).len(), 1);
     }
 }
