@@ -4,7 +4,7 @@ const I18N = {
     app: "kesal-rangeur",
     scan: "Analyser maintenant", scanning: "Analyse en cours…",
     tab_home: "Accueil", tab_sim: "Simulation", tab_plan: "Détail", tab_sort: "À trier", tab_history: "Historique",
-    tab_library: "Bibliothèque", tab_settings: "Réglages", tab_log: "Journal", tab_about: "À propos",
+    tab_library: "Bibliothèque", tab_regroup: "Regroupement", tab_settings: "Réglages", tab_log: "Journal", tab_about: "À propos",
     pill_dry: "Essai à blanc", pill_busy: "Analyse…",
     dry_banner: "Simulation : l'appli analyse et propose, mais ne copie, ne déplace et ne supprime rien. Pour ranger vraiment, choisissez Manuel (vous validez chaque élément) ou Auto, en haut.",
     cat_film: "Film", cat_serie: "Série", cat_dessin_anime: "Dessin animé", cat_telerealite: "Télé / téléréalité",

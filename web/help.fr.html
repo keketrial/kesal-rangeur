@@ -53,6 +53,26 @@
 <h3 id="services">Plex, Jellyfin, Home Assistant</h3>
 <p>Après un rangement, le dossier concerné est rafraîchi (facultatif). <b>Plex</b> : adresse <code>:32400</code> + jeton (<code>X-Plex-Token</code>). <b>Jellyfin</b> : <code>:8096</code> + clé (Tableau de bord → Avancé → Clés API). <b>Home Assistant</b> : <code>:8123</code> + jeton longue durée. Bouton <b>Tester</b> dans Réglages.</p>
 
+<h3 id="qbittorrent">qBittorrent : savoir quand un téléchargement est terminé</h3>
+<p><b>À quoi ça sert.</b> Par défaut, l'appli devine qu'un téléchargement est fini quand plus rien n'a changé dans le dossier depuis le délai réglé (« minutes de calme »). C'est correct mais approximatif : un gros torrent qui ralentit, ou qui est mis en pause, peut sembler fini alors qu'il ne l'est pas. Avec cette option, <b>l'appli interroge qBittorrent</b> à chaque analyse et lui demande l'état de chaque torrent :</p>
+<ul>
+  <li><b>100 % et en partage (ou en pause après partage)</b> : fini. L'élément est rangeable <b>tout de suite</b>, sans attendre le délai de calme.</li>
+  <li><b>Pas à 100 %, en pause, en vérification des fichiers ou en déplacement</b> : l'élément reste « En attente » avec la raison (« téléchargement en cours (42 %) »), même si ses fichiers sont déjà sur le disque.</li>
+  <li><b>qBittorrent ne connaît pas l'élément</b> (fichier posé à la main) <b>ou ne répond pas</b> : l'appli revient au délai de calme habituel. Rien ne se bloque.</li>
+</ul>
+<p>Le partage (seed) n'est pas gêné : avec l'action « Copier », l'original reste là où qBittorrent le garde.</p>
+<p><b>Comment la régler</b> (Réglages → Plex, Jellyfin, Home Assistant → qBittorrent) :</p>
+<ol>
+  <li><b>Interface Web de qBittorrent</b> : dans qBittorrent, Outils → Options → Interface Web, elle doit être activée. Notez son adresse et son port (souvent <code>http://adresse-de-la-machine:8080</code>).</li>
+  <li><b>Adresse, identifiant, mot de passe</b> : ceux de cette interface Web. Le mot de passe est rangé dans <code>secrets.json</code> (lisible par vous seul), jamais dans le fichier de réglages.</li>
+  <li><b>Correspondance des dossiers</b> : qBittorrent donne des chemins <i>tels qu'il les voit</i>. S'il tourne dans Docker, ce n'est pas le chemin de votre machine. Écrivez une ligne par dossier, « chemin vu par qBittorrent = chemin sur la machine de l'appli », par exemple <code>/downloads = /run/media/moi/Disque/Torrents</code>. Si qBittorrent et l'appli voient les mêmes chemins, laissez vide.</li>
+  <li><b>Tester les services</b> : doit répondre « qBittorrent répond : N torrent(s), M terminé(s) ».</li>
+</ol>
+<p>Le dossier d'arrivée de l'appli doit être le dossier de téléchargement de qBittorrent (ou un dossier dedans). Si l'identifiant est refusé plusieurs fois, qBittorrent bloque l'adresse quelques minutes : attendez avant de réessayer.</p>
+
+<h3 id="regroupement">Regroupement des séries</h3>
+<p>Une saison posée telle quelle à la racine de la bibliothèque (<code>Titre.S01.MULTi.1080p-GROUPE</code>) n'est pas dans un dossier de série. Quand une saison suivante arrive, elle va dans un vrai dossier <code>Titre (Année)/</code> créé à côté. L'onglet <b>Regroupement</b> prépare, <b>en essai à blanc</b>, le déplacement des anciennes saisons dans ce même dossier, avec l'arborescence exacte. Vous validez série par série (mode Manuel). Rien n'est renommé ni supprimé, et chaque regroupement s'annule d'un clic. Plex ou Jellyfin relisent ensuite la série : leur historique de lecture peut être perdu pour ces épisodes.</p>
+
 <h3 id="docker">Docker</h3>
 <pre><code>services:
   rangeur:

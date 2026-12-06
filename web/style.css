@@ -158,3 +158,5 @@ input:focus,select:focus{outline:2px solid var(--accent);outline-offset:-1px}
 @media (max-width:640px){.modesw button{padding:5px 8px;font-size:12px}}
 .dest-pick{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--muted,#6b7280)}
 .dest-pick select{font:inherit;min-height:0;padding:3px 6px}
+
+.tree{white-space:pre;overflow-x:auto;font-size:12px;line-height:1.5;margin:8px 0;padding:8px 10px;background:var(--bg-soft,rgba(127,127,127,.08));border-radius:6px}

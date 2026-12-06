@@ -110,6 +110,14 @@ pub struct Integrations {
     /// Forcer la bibliothèque Plex d'une catégorie (numéro de section) si la détection par nom de dossier ne suffit pas.
     #[serde(default)]
     pub plex_sections: BTreeMap<Category, String>,
+    /// qBittorrent (API Web) : sert à savoir qu'un téléchargement est terminé. Le mot de passe est dans `secrets.json`.
+    #[serde(default)]
+    pub qbittorrent_url: String,
+    #[serde(default)]
+    pub qbittorrent_user: String,
+    /// Chemin vu par qBittorrent → chemin sur cette machine (ex. « /downloads » → « /run/media/kev/Sauvegarde/Torrents »).
+    #[serde(default)]
+    pub qbittorrent_paths: BTreeMap<String, String>,
 }
 
 /// Secrets saisis dans l'interface : fichier à part, lisible par le seul propriétaire.
@@ -123,6 +131,8 @@ pub struct Secrets {
     pub jellyfin: String,
     #[serde(default)]
     pub ha: String,
+    #[serde(default)]
+    pub qbittorrent: String,
 }
 
 /// Écrit un fichier de façon atomique (fichier temporaire puis renommage) ; `private` : droits 600 dès la création.

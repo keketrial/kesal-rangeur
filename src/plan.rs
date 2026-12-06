@@ -127,6 +127,9 @@ pub struct Item {
     pub decision: Decision,
     /// Doublon qu'on peut remplacer par la version qui arrive.
     pub remplacement: Option<Remplacement>,
+    /// qBittorrent a confirmé que le téléchargement est terminé (le délai sans modification ne s'applique plus).
+    #[serde(default)]
+    pub termine: bool,
 }
 
 /// Index des films déjà rangés (pour les doublons).
@@ -340,6 +343,10 @@ pub struct Planner {
     pub series: BTreeMap<Category, Vec<LibEntry>>,
     choices: Mutex<HashMap<String, Choice>>,
     choices_path: PathBuf,
+    /// Dernier état lu chez qBittorrent (None = non configuré ou injoignable).
+    qb: Mutex<Option<crate::qbit::Snapshot>>,
+    /// Dernier message d'erreur de qBittorrent (pour l'affichage).
+    pub qb_erreur: Mutex<Option<String>>,
 }
 
 fn category_from_mode(mode: &str) -> Option<Category> {
@@ -362,7 +369,7 @@ impl Planner {
         let choices_path = cfg.data_dir.join("choices.json");
         let choices = std::fs::read_to_string(&choices_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let movies = MovieIndex::scan(&roots);
-        Planner { cfg, tmdb, movies, series, choices: Mutex::new(choices), choices_path }
+        Planner { cfg, tmdb, movies, series, choices: Mutex::new(choices), choices_path, qb: Mutex::new(None), qb_erreur: Mutex::new(None) }
     }
 
     /// Même bibliothèques déjà lues, autres réglages (sert aux essais de configuration : pas de nouvelle lecture du NAS).
@@ -376,7 +383,7 @@ impl Planner {
         } else {
             self.movies.clone()
         };
-        Planner { choices_path: self.choices_path.clone(), choices: Mutex::new(self.choices.lock().unwrap().clone()), series: self.series.clone(), movies, cfg, tmdb }
+        Planner { choices_path: self.choices_path.clone(), choices: Mutex::new(self.choices.lock().unwrap().clone()), series: self.series.clone(), movies, cfg, tmdb, qb: Mutex::new(self.qb.lock().unwrap().clone()), qb_erreur: Mutex::new(None) }
     }
 
     /// Films déjà présents (titre lu, année, chemin), pour l'onglet Bibliothèque.
@@ -419,6 +426,21 @@ impl Planner {
         self.cfg.rules.iter().find_map(|r| titles.iter().any(|t| norm::similarity(t, &r.title) >= 0.95).then_some(r.category))
     }
 
+    /// Dossier de série « Titre (Année) » (ou selon le format réglé) pour la fiche `c`, sous `root`.
+    pub fn show_folder(&self, c: &Candidate, root: &Path) -> PathBuf {
+        let dir = match c.year {
+            Some(y) => format!("{} ({y})", safe_name(&c.title)),
+            None => safe_name(&c.title),
+        };
+        match self.cfg.naming.formats() {
+            Some(fmt) => {
+                let ctx = naming::Ctx { n: c.title.clone(), y: c.year, ..Default::default() };
+                root.join(naming::render(&fmt.series_folder, &ctx).map(|v| v.join(" ")).unwrap_or(dir))
+            }
+            None => root.join(dir),
+        }
+    }
+
     /// Cherche le dossier de série existant qui correspond (toutes catégories confondues).
     fn find_series(&self, titles: &[&str], year: Option<u16>) -> Option<&LibEntry> {
         let mut best: Option<(&LibEntry, f32)> = None;
@@ -435,6 +457,8 @@ impl Planner {
                     continue;
                 }
                 let s = titles.iter().map(|t| norm::similarity(t, &e.title)).fold(0.0, f32::max);
+                // à ressemblance égale, un vrai dossier de série passe avant un dossier de saison posé à la racine
+                let s = if e.bare { s - 0.001 } else { s };
                 if s >= 0.9 && best.map_or(true, |(_, bs)| s > bs) {
                     best = Some((e, s));
                 }
@@ -459,7 +483,29 @@ impl Planner {
         })
     }
 
+    /// Relit l'état des torrents chez qBittorrent (si configuré). En cas de panne, on garde l'ancien délai sans modification.
+    pub async fn refresh_qbit(&self) {
+        let i = &self.cfg.integrations;
+        let pass = crate::config::Secrets::load(&self.cfg.data_dir).qbittorrent;
+        if i.qbittorrent_url.trim().is_empty() || pass.is_empty() {
+            *self.qb.lock().unwrap() = None;
+            *self.qb_erreur.lock().unwrap() = None;
+            return;
+        }
+        match crate::qbit::fetch(&i.qbittorrent_url, &i.qbittorrent_user, &pass).await {
+            Ok(list) => {
+                *self.qb.lock().unwrap() = Some(crate::qbit::Snapshot::from_torrents(list, &i.qbittorrent_paths));
+                *self.qb_erreur.lock().unwrap() = None;
+            }
+            Err(e) => {
+                *self.qb.lock().unwrap() = None;
+                *self.qb_erreur.lock().unwrap() = Some(e);
+            }
+        }
+    }
+
     pub async fn plan_input(&self, input: &Input) -> anyhow::Result<Vec<Item>> {
+        self.refresh_qbit().await;
         let mut names: Vec<_> = std::fs::read_dir(&input.path)?.filter_map(|e| e.ok()).collect();
         names.sort_by_key(|e| e.file_name());
         let mut items = Vec::new();
@@ -482,6 +528,7 @@ impl Planner {
             candidats: vec![],
             decision: Decision::Ignorer { raison: String::new() },
             remplacement: None,
+            termine: false,
         };
         if library::is_junk_name(&name) {
             item.decision = Decision::Ignorer { raison: "fichier système".into() };
@@ -495,7 +542,15 @@ impl Planner {
             item.decision = Decision::Ignorer { raison: "pas une vidéo".into() };
             return item;
         }
-        match tokio::task::block_in_place(|| check_settled(path, input.settle_minutes)) {
+        // qBittorrent sait mieux que nous si le téléchargement est fini.
+        let verdict = self.qb.lock().unwrap().as_ref().map(|s| s.verdict(path)).unwrap_or(crate::qbit::Verdict::Inconnu);
+        if let crate::qbit::Verdict::EnCours(raison) = &verdict {
+            item.decision = Decision::Attendre { raison: raison.clone() };
+            return item;
+        }
+        item.termine = verdict == crate::qbit::Verdict::Termine;
+        let settle = if item.termine { 0 } else { input.settle_minutes };
+        match tokio::task::block_in_place(|| check_settled(path, settle)) {
             Settle::Pret => {}
             Settle::Transfert { fichier } => {
                 item.decision = Decision::Attendre { raison: format!("transfert en cours ({fichier})") };
@@ -868,6 +923,18 @@ impl Planner {
                         Err(_) => Decision::ATrier { raison: format!("intégrale reçue, mais la série existe déjà (saisons {have:?})"), propositions: vec![lib.path.display().to_string()] },
                     };
                 }
+                // La série n'a qu'un dossier de saison posé à la racine : on crée son dossier de série « Titre (Année) »
+                // à côté, et la nouvelle saison y va (le regroupement y déplacera aussi l'ancienne, après validation).
+                if lib.bare {
+                    if let Some(root) = lib.path.parent() {
+                        let show = self.show_folder(c, root);
+                        let nouveau = !show.exists();
+                        if let Some(fmt) = self.cfg.naming.formats() {
+                            return self.name_series(item, c, &fmt, show, nouveau, renum, None, &props).await;
+                        }
+                        return Decision::Ranger { vers: show.join(&final_name), nouveau_dossier: nouveau, renumerotation: renum, renommages, fichiers: vec![] };
+                    }
+                }
                 if let Some(fmt) = self.cfg.naming.formats() {
                     return self.name_series(item, c, &fmt, lib.path.clone(), false, renum, Some(naming::detect_season_style(&lib.path)).flatten(), &props).await;
                 }
@@ -1042,7 +1109,7 @@ mod tests {
         }
         // (l'identification TMDB d'une intégrale n'est pas joignable en test : on appelle la comparaison directement)
         let nom = "Show.COMPLETE.MULTi.1080p-GRP".to_string();
-        let it = Item { source: root.clone(), entree: input.path.clone(), release: parser::parse(&nom), nom, reconnu: None, candidats: vec![], decision: Decision::Ignorer { raison: String::new() }, remplacement: None };
+        let it = Item { source: root.clone(), entree: input.path.clone(), release: parser::parse(&nom), nom, reconnu: None, candidats: vec![], decision: Decision::Ignorer { raison: String::new() }, remplacement: None, termine: false };
         let lib = pl.find_series(&["Show"], None).expect("série de la bibliothèque");
         let d = pl.partial_decision(&it, lib).expect("comparaison épisode par épisode");
         let Decision::Ranger { fichiers, .. } = &d else { panic!("{d:?}") };
@@ -1068,6 +1135,33 @@ mod tests {
         assert_eq!(m[&choice_key(&s6)].category, Some(Category::Serie), "la saison 6, choisie avant, suit");
         assert_eq!(m[&series_key(&s14)].category, Some(Category::Serie), "les saisons à venir aussi");
         assert_eq!(m[&choice_key(&autre)].category, Some(Category::DessinAnime), "une autre série ne bouge pas");
+    }
+
+    fn labo_series(root: &Path) -> Planner {
+        let mut cfg = crate::web::default_config();
+        cfg.data_dir = root.join("data");
+        cfg.destinations.insert(Category::Serie, root.join("series"));
+        let tmdb = Arc::new(Tmdb::new("x".into(), "fr-FR".into(), &cfg.data_dir).unwrap());
+        Planner::new(Arc::new(cfg), tmdb)
+    }
+
+    #[test]
+    fn dossier_de_serie_au_nom_tmdb_a_cote_d_un_dossier_de_saison() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path().join("series");
+        touch(&s.join("Your.Friends.and.Neighbors.S01.MULTi.1080p.WEB.H265-FW/Your.Friends.and.Neighbors.S01E01.mkv"), "x");
+        let pl = labo_series(t.path());
+        let noms = ["Vrais voisins, faux amis", "Your Friends and Neighbors"];
+        // seul le dossier de saison existe : c'est lui qui répond, et il est marqué « à la racine »
+        let e = pl.find_series(&noms, Some(2025)).unwrap();
+        assert!(e.bare);
+        let c = Candidate { id: 1, media: Media::Tv, title: "Vrais voisins, faux amis".into(), original_title: "Your Friends & Neighbors".into(), year: Some(2025), genres: vec![], countries: vec![], poster: None, overview: String::new(), popularity: 0.0, sim: 1.0, score: 1.0 };
+        assert_eq!(pl.show_folder(&c, &s), s.join("Vrais voisins, faux amis (2025)"));
+        // une fois le dossier de la série créé, c'est lui qui est choisi (pas le dossier de saison)
+        touch(&s.join("Vrais voisins, faux amis (2025)/Your.Friends.and.Neighbors.S02.MULTi.VFF.1080p.WEB.H265-TyHD/Your.Friends.and.Neighbors.S02E01.mkv"), "x");
+        let pl = labo_series(t.path());
+        let e = pl.find_series(&noms, Some(2025)).unwrap();
+        assert!(!e.bare, "le dossier de la série passe avant le dossier de saison : {}", e.name);
     }
 
     #[test]

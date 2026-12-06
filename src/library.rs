@@ -33,6 +33,10 @@ pub struct LibEntry {
     pub complete: bool,
     /// Meilleure qualité vue dans ce dossier.
     pub best_quality: u32,
+    /// Dossier de publication posé tel quel à la racine (« Titre.S01.MULTi.1080p-GROUPE ») : une saison (ou une
+    /// intégrale), pas un dossier de série qui rangerait ses saisons.
+    #[serde(default)]
+    pub bare: bool,
 }
 
 impl LibEntry {
@@ -78,6 +82,7 @@ pub fn scan_folder(path: &Path, name: &str) -> LibEntry {
         videos: 0,
         complete: top.complete,
         best_quality: top.quality_score(),
+        bare: !top.title.is_empty() && (!top.seasons.is_empty() || top.complete),
     };
     // Une saison n'existe que si une vidéo s'y trouve : un dossier « S01 » vide (créé par Resilio, ou laissé par un
     // ancien rangement raté) ne doit pas faire croire que la saison est déjà là. On retient donc les sous-dossiers
@@ -134,6 +139,26 @@ pub fn scan_folder(path: &Path, name: &str) -> LibEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dossier_de_saison_a_la_racine_est_repere() {
+        let t = tempfile::tempdir().unwrap();
+        let w = |p: &str| {
+            std::fs::create_dir_all(t.path().join(p).parent().unwrap()).unwrap();
+            std::fs::write(t.path().join(p), "x").unwrap();
+        };
+        w("Your.Friends.and.Neighbors.S01.MULTi.1080p.WEB.H265-FW/Your.Friends.and.Neighbors.S01E01.mkv");
+        w("American Dad.S01-S17.MULTI.TRUEFRENCH.1080p.WEB.x264-FTMVHD/American.Dad.S01E01.mkv");
+        w("Friends.COMPLETE.X265.HEVC.1080p.MULTi.BLURAY.AvALoN/Friends.S01E01.mkv");
+        w("Les Griffin (1999)/Family.Guy.S01.MULTi.1080p.WEB.H264-FW/Family.Guy.S01E01.mkv");
+        w("Anne with an E/Anne - S01 - Multi HEVC/Anne.S01E01.mkv");
+        w("Baby Reindeer/Baby.Reindeer.S01E01.mkv");
+        let by: std::collections::BTreeMap<_, _> = scan_series(t.path()).unwrap().into_iter().map(|e| (e.name.clone(), e.bare)).collect();
+        assert!(by["Your.Friends.and.Neighbors.S01.MULTi.1080p.WEB.H265-FW"], "dossier de publication à la racine");
+        assert!(by["American Dad.S01-S17.MULTI.TRUEFRENCH.1080p.WEB.x264-FTMVHD"], "pack de saisons");
+        assert!(by["Friends.COMPLETE.X265.HEVC.1080p.MULTi.BLURAY.AvALoN"], "intégrale");
+        assert!(!by["Les Griffin (1999)"] && !by["Anne with an E"] && !by["Baby Reindeer"], "vrais dossiers de série");
+    }
 
     #[test]
     fn dossier_de_saison_vide_ne_compte_pas() {

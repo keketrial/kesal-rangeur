@@ -143,5 +143,18 @@ pub async fn test_all(cfg: &Config, sec: &Secrets) -> Value {
         }
     };
     res.insert("ha".into(), ha);
+    // qBittorrent
+    let qb = if cfg.integrations.qbittorrent_url.is_empty() || sec.qbittorrent.is_empty() {
+        serde_json::json!({"ok": null, "message": "non configuré"})
+    } else {
+        match crate::qbit::fetch(&cfg.integrations.qbittorrent_url, &cfg.integrations.qbittorrent_user, &sec.qbittorrent).await {
+            Ok(l) => {
+                let done = l.iter().filter(|t| t.progress >= 1.0).count();
+                serde_json::json!({"ok": true, "message": format!("qBittorrent répond : {} torrent(s), {} terminé(s)", l.len(), done)})
+            }
+            Err(e) => serde_json::json!({"ok": false, "message": e}),
+        }
+    };
+    res.insert("qbittorrent".into(), qb);
     Value::Object(res)
 }

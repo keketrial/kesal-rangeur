@@ -35,6 +35,7 @@ const TIPS = {
   simulation: "Tout ce qui serait fait : fichiers, volume, dossiers créés, renommages, doublons. Rien n'est écrit.",
   auto: "Analyse seule toutes les N minutes, range ce qui est sûr et remplace les versions nettement moins bonnes. Les doutes attendent votre choix.",
   services: "Après un rangement, Plex / Jellyfin rafraîchissent seulement le dossier concerné. Facultatif.",
+  qbittorrent: "Facultatif. L'appli demande à qBittorrent si le téléchargement est terminé (100 %) au lieu de deviner avec un délai. Il faut l'adresse de son interface Web, l'identifiant, le mot de passe, et la correspondance entre ses dossiers et les vôtres.",
   attente: "Chaque élément arrivé et ce que l'appli en ferait. Rien n'est exécuté en simulation.",
   trier: "Quand l'appli hésite, elle ne range pas : vous choisissez la bonne fiche, elle s'en souvient.",
   historique: "Les rangements effectués. Chacun peut être annulé : seuls les fichiers créés sont retirés.",
@@ -47,7 +48,7 @@ const short = (p, n = 70) => { p = String(p); return p.length > n ? "…" + p.sl
 // ---------- navigation ----------
 const TABS = [
   ["accueil", "tab_home"], ["simulation", "tab_sim"], ["plan", "tab_plan"], ["trier", "tab_sort"], ["historique", "tab_history"],
-  ["bibliotheque", "tab_library"], ["reglages", "tab_settings"], ["journal", "tab_log"], ["apropos", "tab_about"],
+  ["bibliotheque", "tab_library"], ["regroupement", "tab_regroup"], ["reglages", "tab_settings"], ["journal", "tab_log"], ["apropos", "tab_about"],
 ];
 const VIEWS = {}; // rempli plus bas : id → fonction qui dessine l'onglet
 const dirty = new Set(); // onglets à redessiner la prochaine fois qu'on les ouvre
@@ -247,6 +248,15 @@ function bindReplace(root) {
     catch (e) { toast(e.message); b.disabled = false; }
   }));
 }
+/** Arbre des dossiers (noms exacts) : bibliothèque → dossier de la série → dossier reçu. */
+function treeOf(vers, source, nouveau) {
+  const parts = String(vers).split("/").filter(Boolean);
+  if (parts.length < 3) return "";
+  const [root, show, rel] = [parts[parts.length - 3], parts[parts.length - 2], parts[parts.length - 1]];
+  const isDir = !/\.(mkv|mp4|avi|m4v|mov|ts|wmv)$/i.test(rel);
+  if (!isDir) return "";
+  return `<details class="ren"><summary>Voir l'arborescence</summary><pre class="mono tree">/${esc(parts.slice(0, -3).join("/"))}/${esc(root)}/\n└── ${esc(show)}/${nouveau ? "   (nouveau dossier)" : ""}\n    └── ${esc(rel)}/   ← copié depuis ${esc(String(source).split("/").slice(0, -1).pop() || "")}/</pre></details>`;
+}
 function itemCard(it, opts = {}) {
   const d = it.decision, r = it.reconnu;
   const title = r ? `${esc(r.titre)}${r.annee ? ` <span class="muted">(${r.annee})</span>` : ""}` : `<span class="muted">${esc(it.release.title || "—")}</span>`;
@@ -258,7 +268,7 @@ function itemCard(it, opts = {}) {
   switch (d.decision) {
     case "ranger":
       tags.unshift(r && r.media === "movie" ? `<span class="tag ok">Sera rangé</span>` : `<span class="tag ok">${d.nouveau_dossier ? "Nouveau dossier" : "Dossier de la série existant"}</span>`);
-      detail = `<span class="path mono" title="${esc(d.vers)}">→ ${esc(short(d.vers, 90))}</span>`;
+      detail = `<span class="path mono" title="${esc(d.vers)}">→ ${esc(short(d.vers, 90))}</span>` + treeOf(d.vers, it.source, d.nouveau_dossier);
       if (d.renommages.length) {
         const renum = d.renumerotation ? `Renumérotation S${String(d.renumerotation[0]).padStart(2, "0")} → S${String(d.renumerotation[1]).padStart(2, "0")} · ` : "";
         const named = d.fichiers && d.fichiers.length;
@@ -419,6 +429,47 @@ async function vHistory(v) {
   bindRun(v);
 }
 
+// ---------- Regroupement ----------
+async function vRegroup(v) {
+  const r = await api("/api/regroup");
+  const real = !r.essai;
+  const gs = r.groupes;
+  const total = gs.reduce((n, g) => n + g.groupe.deplacements.length, 0);
+  const journal = r.journal || [];
+  v.innerHTML = `<h2>Regroupement des séries</h2>
+    <p class="lead">Certaines saisons sont posées en vrac dans la bibliothèque (<span class="mono">Titre.S01.MULTi.1080p-GROUPE</span>). Ici, chacune est rangée dans le dossier de sa série, comme <span class="mono">Les Griffin (1999)/</span>. Rien n'est renommé ni supprimé : un dossier est seulement déplacé d'un cran, et chaque regroupement s'annule d'un clic.</p>
+    <div class="actions"><input id="rgF" placeholder="Une seule série (facultatif)…" value="${esc(r.filtre || "")}" style="min-width:240px">
+      <button class="btn primary" id="rgGo" type="button" ${r.en_cours ? "disabled" : ""}>${r.en_cours ? `Préparation… ${r.fait}/${r.total}` : "Préparer le regroupement (essai à blanc)"}</button></div>
+    ${!real ? `<p class="muted">Mode simulation : on peut préparer et regarder, mais rien ne sera déplacé. Passez en Manuel pour valider.</p>` : ""}
+    ${!r.pret && !r.en_cours ? `<div class="empty"><b>Rien de préparé</b>Lancez d'abord une analyse (bouton en haut), puis la préparation. Elle ne déplace rien.</div>` : ""}
+    ${r.pret ? `<p><b>${gs.length}</b> série(s) à regrouper · <b>${total}</b> dossier(s) à déplacer · ${r.ecartes.length} écarté(s)</p>
+    ${gs.map((g) => `<div class="card"><div class="row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><b>${esc(g.groupe.titre)}</b>${g.groupe.annee ? `<span class="muted">(${g.groupe.annee})</span>` : ""}<span class="tag info">${catName(g.groupe.categorie)}</span>${g.groupe.existe ? `<span class="tag ok">dossier de la série existant</span>` : `<span class="tag warn">nouveau dossier</span>`}</div>
+      <pre class="mono tree">${esc(g.arbre)}</pre>
+      <div class="actions">${real ? `<button class="btn small primary" data-rg="${esc(g.groupe.id)}">Valider ce regroupement</button>` : ""}</div></div>`).join("")}
+    ${r.ecartes.length ? `<details class="card"><summary><b>Écartés</b> <span class="muted">(${r.ecartes.length}) — à regrouper à la main ou via « Corriger la fiche »</span></summary>${r.ecartes.map((e) => `<div class="mono" style="margin:6px 0">${esc(e.chemin)}<br><span class="muted">${esc(e.raison)}</span></div>`).join("")}</details>` : ""}` : ""}
+    ${journal.length ? `<h3>Déjà regroupés</h3>${journal.map((t) => `<div class="card"><div class="row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><span class="tag ${t.statut === "fait" ? "ok" : ""}">${t.statut === "fait" ? "Regroupé" : "Annulé"}</span><b>${esc(t.titre)}</b><span class="muted">${new Date(t.t * 1000).toLocaleString()}</span></div>
+      ${t.paires.map((p) => `<div class="mono muted">${esc(p.de)}<br>→ ${esc(p.vers)}</div>`).join("")}
+      ${t.statut === "fait" ? `<div class="actions"><button class="btn small danger" data-rgundo="${esc(t.id)}">Annuler ce regroupement</button></div>` : ""}</div>`).join("")}` : ""}`;
+  $("#rgGo", v).addEventListener("click", async () => {
+    try { await api("/api/regroup/scan", { method: "POST", body: { filtre: $("#rgF", v).value } }); } catch (e) { toast(e.message); return; }
+    const poll = async () => { const x = await api("/api/regroup"); if (x.en_cours) { setTimeout(poll, 1500); const b = $("#rgGo", v); if (b) b.textContent = `Préparation… ${x.fait}/${x.total}`; } else vRegroup(v); };
+    poll();
+  });
+  if (r.en_cours) setTimeout(() => vRegroup(v), 2000);
+  v.querySelectorAll("[data-rg]").forEach((b) => b.addEventListener("click", async () => {
+    const g = gs.find((x) => x.groupe.id === b.dataset.rg);
+    if (!confirm(`Déplacer ${g.groupe.deplacements.length} dossier(s) dans « ${g.groupe.dossier.split("/").pop()} » ?\n\nRien n'est supprimé ni renommé, et c'est annulable. Plex re-scannera la série : l'historique de lecture peut être perdu pour ces épisodes.`)) return;
+    b.disabled = true;
+    try { await api("/api/regroup/apply", { method: "POST", body: { id: b.dataset.rg } }); toast("Regroupé"); invalidate("bibliotheque", "plan"); } catch (e) { toast("Refusé : " + e.message); }
+    vRegroup(v);
+  }));
+  v.querySelectorAll("[data-rgundo]").forEach((b) => b.addEventListener("click", async () => {
+    if (!confirm("Remettre les dossiers à leur place d'origine ?")) return;
+    try { await api("/api/regroup/undo", { method: "POST", body: { id: b.dataset.rgundo } }); toast("Annulé"); invalidate("bibliotheque", "plan"); } catch (e) { toast("Annulation refusée : " + e.message); }
+    vRegroup(v);
+  }));
+}
+
 // ---------- Bibliothèque ----------
 async function vLibrary(v, cached) {
   let lib; if (cached && S.lib) lib = S.lib; else { try { lib = await api("/api/library"); } catch (e) { lib = { pret: false }; } S.lib = lib; }
@@ -507,6 +558,12 @@ async function vSettings(v) {
     <div class="two"><label class="field"><span>Adresse de Home Assistant</span><input id="s_haurl" value="${esc(s.ha_url)}" placeholder="http://192.168.1.20:8123"></label>
       <label class="field"><span>Jeton Home Assistant ${secTag(s.secrets.ha)}</span><input id="s_hatok" type="password" autocomplete="off" placeholder="vide = inchangé"></label></div>
     <label class="field"><span>Service de notification Home Assistant (facultatif)</span><input id="s_haserv" value="${esc(s.ha_service)}" placeholder="notify.mobile_app_mon_iphone"></label>
+    <h4 style="margin:14px 0 4px">qBittorrent : savoir quand un téléchargement est terminé ${helpBtn("qbittorrent")}</h4>
+    <div class="banner info"><span>ℹ️</span><span>Sans cette option, l'appli devine qu'un fichier est fini quand il n'a plus changé depuis un moment. Avec elle, <b>qBittorrent le dit lui-même</b> : le fichier est rangeable dès qu'il est à 100 %, et jamais avant, même si le téléchargement ralentit ou se met en pause.</span></div>
+    <div class="two"><label class="field"><span>Adresse de qBittorrent</span><input id="s_qburl" value="${esc(s.qbittorrent_url)}" placeholder="http://192.168.1.40:8085"></label>
+      <label class="field"><span>Identifiant qBittorrent</span><input id="s_qbuser" value="${esc(s.qbittorrent_user)}" placeholder="admin" autocomplete="off"></label></div>
+    <label class="field"><span>Mot de passe qBittorrent ${secTag(s.secrets.qbittorrent)}</span><input id="s_qbpass" type="password" autocomplete="off" placeholder="vide = inchangé"></label>
+    <label class="field"><span>Correspondance des dossiers (une ligne par dossier : « vu par qBittorrent = sur ce PC »)</span><textarea id="s_qbpaths" rows="3" spellcheck="false" placeholder="/downloads = /run/media/kev/Sauvegarde/Torrents">${esc(s.qbittorrent_paths)}</textarea></label>
     <button class="btn" id="b_svctest" type="button">Tester les services</button> <span id="svcres" class="muted"></span></div>
   <div class="save-bar"><span class="muted" id="saveInfo"></span><button class="btn primary" id="saveBtn" type="button">${t("save")}</button></div>`;
   drawInputs(); drawFilmLibs(); drawRules();
@@ -558,7 +615,7 @@ async function vSettings(v) {
     await save(true); $("#svcres").textContent = "Test en cours…";
     const r = await api("/api/services/test", { method: "POST" });
     const f = (n, x) => `${n} : ${x.ok === null ? "non configuré" : (x.ok ? "✓ " : "✗ ") + x.message}`;
-    $("#svcres").innerHTML = [f("Plex", r.plex), f("Jellyfin", r.jellyfin), f("Home Assistant", r.ha)].map(esc).join("<br>");
+    $("#svcres").innerHTML = [f("Plex", r.plex), f("Jellyfin", r.jellyfin), f("Home Assistant", r.ha), f("qBittorrent", r.qbittorrent)].map(esc).join("<br>");
   };
 }
 function drawInputs() {
@@ -605,7 +662,8 @@ async function save(quiet) {
     plex_url: $("#s_plexurl").value, jellyfin_url: $("#s_jfurl").value, ha_url: $("#s_haurl").value, ha_service: $("#s_haserv").value,
     naming: { preset: $("#n_preset").value, movie: $("#n_movie").value, episode: $("#n_episode").value, season_folder: $("#n_season").value, series_folder: $("#n_series").value },
     essai: $("#s_essai").checked, copy_method: $("#s_method").value, scan_interval_min: Math.max(0, +$("#s_interval").value || 0), auto_range: $("#s_auto").checked,
-    tmdb_key: $("#s_tmdb").value, plex_token: $("#s_plextok").value, jellyfin_key: $("#s_jftok").value, ha_token: $("#s_hatok").value };
+    tmdb_key: $("#s_tmdb").value, plex_token: $("#s_plextok").value, jellyfin_key: $("#s_jftok").value, ha_token: $("#s_hatok").value,
+    qbittorrent_url: $("#s_qburl").value, qbittorrent_user: $("#s_qbuser").value, qbittorrent_paths: $("#s_qbpaths").value, qbittorrent_password: $("#s_qbpass").value };
   if (S.status && S.status.essai && !body.essai &&
       !confirm("Vous allez DÉSACTIVER l'essai à blanc.\n\nÀ partir de maintenant, « Ranger » copiera réellement dans votre bibliothèque (chaque rangement reste annulable depuis l'Historique).\n\nContinuer ?")) { $("#s_essai").checked = true; return; }
   try { const res = await api("/api/settings", { method: "POST", body }); if (res.jetons_effaces && res.jetons_effaces.length) toast("Adresse modifiée : saisissez à nouveau le jeton de " + res.jetons_effaces.join(", "));  if (!quiet) toast(t("saved")); invalidate("accueil", "plan", "trier", "historique", "bibliotheque"); await refreshStatus(); if (!quiet) vSettings(pane("reglages")); }
@@ -662,7 +720,7 @@ async function openHelp(anchor) {
 }
 function scrollHelp(id) { const el = $("#helpBody").querySelector("#" + CSS.escape(id)); if (el) $("#helpBody").scrollTo({ top: el.offsetTop - 8 }); }
 
-Object.assign(VIEWS, { accueil: vHome, simulation: vSim, plan: vPlan, trier: vSort, historique: vHistory, bibliotheque: vLibrary, reglages: vSettings, journal: vLog, apropos: vAbout });
+Object.assign(VIEWS, { accueil: vHome, simulation: vSim, plan: vPlan, trier: vSort, historique: vHistory, bibliotheque: vLibrary, regroupement: vRegroup, reglages: vSettings, journal: vLog, apropos: vAbout });
 
 // ---------- démarrage ----------
 // Bulle d'aide des « ? » : au survol, au clavier ou au toucher ; aucun changement de page.

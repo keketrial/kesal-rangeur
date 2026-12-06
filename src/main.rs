@@ -7,6 +7,8 @@ mod notify;
 mod norm;
 mod parser;
 mod plan;
+mod qbit;
+mod regroup;
 mod replace;
 mod tmdb;
 mod web;
@@ -82,6 +84,27 @@ async fn main() -> anyhow::Result<()> {
             println!("\n{}", if fast { "Les copies instantanées sont possibles : le mode automatique les utilisera." } else { "Aucune copie instantanée possible entre ces deux dossiers : chaque rangement sera une vraie copie (lente, et elle double l'espace utilisé). Vérifiez que les deux sont sur le même volume Btrfs et dans un seul montage Docker." });
         }
         Some("matrix") => matrix(args.get(2).map(|s| s.as_str()).unwrap_or("data/config.toml")).await?,
+        Some("regroup") => {
+            // kesal-rangeur regroup <config.toml> [titre] : essai à blanc du regroupement des dossiers de saison posés
+            // à la racine dans un dossier de série. Ne déplace rien.
+            let cfg = std::sync::Arc::new(config::Config::load(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("data/config.toml")))?);
+            let tmdb = std::sync::Arc::new(tmdb::Tmdb::new(cfg.tmdb_secret()?, cfg.language.clone(), &cfg.data_dir)?);
+            let cfg2 = cfg.clone();
+            let tmdb2 = tmdb.clone();
+            let planner = tokio::task::spawn_blocking(move || plan::Planner::new(cfg2, tmdb2)).await?;
+            let rap = regroup::plan(&planner, args.get(3).map(|s| s.as_str()), &|n, t| {
+                if t > 20 && n % 50 == 0 { eprintln!("  … {n}/{t}"); }
+            })
+            .await;
+            for g in &rap.groupes {
+                println!("{}", regroup::arbre(g));
+            }
+            println!("{} série(s) à regrouper, {} dossier(s) à déplacer, {} écarté(s) ({} dossiers lus)", rap.groupes.len(), rap.groupes.iter().map(|g| g.deplacements.len()).sum::<usize>(), rap.ecartes.len(), rap.dossiers_lus);
+            for e in &rap.ecartes {
+                println!("  écarté : {} — {}", e.chemin.display(), e.raison);
+            }
+            tmdb.save_cache();
+        }
         Some("plan") => {
             // kesal-rangeur plan <config.toml> : essai à blanc, ne touche à rien
             let cfg = std::sync::Arc::new(config::Config::load(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("data/config.toml")))?);

@@ -4,3 +4,4 @@ target/
 config.local.*
 data/
 .claude/
+data-*/

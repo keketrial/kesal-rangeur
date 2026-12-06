@@ -1,5 +1,21 @@
 # Notes de version / Changelog
 
+## 0.1.9 — 06/12/2026
+
+**Correction**
+- **Saison à la racine de la bibliothèque.** Quand une série n'avait qu'un dossier de saison posé tel quel à la racine (`Titre.S01.MULTi.1080p-GROUPE`), la saison suivante était rangée *dans* ce dossier. Elle va maintenant dans un vrai dossier de série au nom TMDB, `Titre (Année)/`, créé à côté.
+
+**Nouveauté : regroupement des séries**
+- Nouvel onglet **Regroupement** (et commande `kesal-rangeur regroup <config> [titre]`) : il prépare, **en essai à blanc**, le déplacement de chaque dossier de saison posé à la racine dans le dossier de sa série, avec l'arborescence exacte (noms de dossiers) avant validation.
+- Rien n'est renommé ni supprimé : un dossier est seulement déplacé d'un cran (même disque, instantané). Chaque regroupement se valide série par série (mode Manuel) et **s'annule d'un clic** ; les dossiers de série créés sont retirés à l'annulation s'ils sont vides. Les séries dont la fiche TMDB est incertaine sont écartées et listées.
+- Les cartes « à ranger » montrent l'arborescence (bibliothèque → dossier de la série → dossier reçu).
+- Après un regroupement, la bibliothèque Plex/Jellyfin concernée est actualisée.
+
+**Nouveauté : qBittorrent dit quand un téléchargement est fini**
+- **À quoi ça sert.** Avant, l'appli devinait qu'un fichier était fini quand rien n'avait changé depuis quelques minutes. Maintenant, si tu relies qBittorrent, **c'est lui qui le dit** : un élément est rangeable dès qu'il est à 100 % (en partage ou en pause après partage), sans attendre le délai de calme. Il reste « En attente » (avec « téléchargement en cours (42 %) ») tant qu'il n'est pas fini, en pause, en vérification ou en déplacement, même si ses fichiers sont déjà sur le disque. L'action « Copier » ne gêne pas le partage.
+- **Comment la régler.** Réglages → Plex, Jellyfin, Home Assistant → *qBittorrent* : adresse de son interface Web (`http://…:8080`), identifiant, mot de passe (rangé dans `secrets.json`, jamais dans les réglages), et la **correspondance des dossiers**, une ligne par dossier, `chemin vu par qBittorrent = chemin sur la machine de l'appli` (ex. `/downloads = /run/media/moi/Disque/Torrents` quand qBittorrent tourne dans Docker). « Tester les services » vérifie la connexion.
+- **Sécurité.** Si qBittorrent est injoignable ou ne connaît pas l'élément, l'appli revient au délai de calme habituel : rien ne se bloque. Dans le fichier de réglages : `qbittorrent_url`, `qbittorrent_user`, `qbittorrent_paths`.
+
 ## 0.1.8 — 02/12/2026
 
 **Amélioration**

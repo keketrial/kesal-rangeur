@@ -60,6 +60,19 @@ pub struct AppState {
     /// Éléments en cours de rangement (évite les doubles clics) et file d'attente : une copie à la fois.
     pub busy: StdMutex<HashSet<String>>,
     pub gate: tokio::sync::Semaphore,
+    /// Regroupement des dossiers de saison à la racine (essai à blanc puis validation).
+    pub regroup: StdMutex<RegroupState>,
+    pub regroup_journal: crate::regroup::Journal,
+}
+
+#[derive(Default)]
+pub struct RegroupState {
+    pub running: bool,
+    pub done: usize,
+    pub total: usize,
+    pub at: u64,
+    pub filtre: String,
+    pub rapport: Option<crate::regroup::Rapport>,
 }
 
 impl AppState {
@@ -107,6 +120,8 @@ pub async fn serve(cfg_path: PathBuf, bind: String) -> anyhow::Result<()> {
         logins: StdMutex::new(LoginGuard::default()),
         busy: StdMutex::new(HashSet::new()),
         gate: tokio::sync::Semaphore::new(1),
+        regroup: StdMutex::new(RegroupState::default()),
+        regroup_journal: crate::regroup::Journal::new(&data_dir),
     });
     st.log("info", format!("kesal-rangeur {} démarré sur {bind}", env!("CARGO_PKG_VERSION")));
     let app = Router::new()
@@ -132,6 +147,10 @@ pub async fn serve(cfg_path: PathBuf, bind: String) -> anyhow::Result<()> {
         .route("/api/replace", post(api_replace))
         .route("/api/history", get(api_history))
         .route("/api/undo", post(api_undo))
+        .route("/api/regroup", get(api_regroup))
+        .route("/api/regroup/scan", post(api_regroup_scan))
+        .route("/api/regroup/apply", post(api_regroup_apply))
+        .route("/api/regroup/undo", post(api_regroup_undo))
         .route("/api/services/test", post(api_services_test))
         .route("/api/naming/preview", post(api_naming_preview))
         .layer(middleware::from_fn_with_state(st.clone(), guard))
@@ -503,6 +522,32 @@ struct SettingsIn {
     jellyfin_key: String,
     #[serde(default)]
     ha_token: String,
+    #[serde(default)]
+    qbittorrent_url: String,
+    #[serde(default)]
+    qbittorrent_user: String,
+    /// Une correspondance par ligne : « chemin vu par qBittorrent = chemin sur cette machine ».
+    #[serde(default)]
+    qbittorrent_paths: String,
+    #[serde(default)]
+    qbittorrent_password: String,
+}
+
+fn parse_paths(t: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut m = BTreeMap::new();
+    for (n, l) in t.lines().enumerate() {
+        let l = l.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let Some((a, b)) = l.split_once('=') else { return Err(format!("ligne {} : écrivez « chemin vu par qBittorrent = chemin sur ce PC »", n + 1)) };
+        let (a, b) = (a.trim(), b.trim());
+        if !a.starts_with('/') || !b.starts_with('/') {
+            return Err(format!("ligne {} : les deux chemins doivent commencer par /", n + 1));
+        }
+        m.insert(a.to_string(), b.to_string());
+    }
+    Ok(m)
 }
 
 fn hint(s: &str) -> Value {
@@ -526,12 +571,15 @@ async fn api_settings_get(State(st): State<S>) -> R<Value> {
         "jellyfin_url": cfg.integrations.jellyfin_url,
         "ha_url": cfg.integrations.ha_url,
         "ha_service": cfg.integrations.ha_service,
+        "qbittorrent_url": cfg.integrations.qbittorrent_url,
+        "qbittorrent_user": cfg.integrations.qbittorrent_user,
+        "qbittorrent_paths": cfg.integrations.qbittorrent_paths.iter().map(|(a, b)| format!("{a} = {b}")).collect::<Vec<_>>().join("\n"),
         "naming": cfg.naming,
         "essai": cfg.essai,
         "copy_method": cfg.copy_method,
         "scan_interval_min": cfg.scan_interval_min,
         "auto_range": cfg.auto_range,
-        "secrets": {"tmdb": hint(&sec.tmdb), "plex": hint(&sec.plex), "jellyfin": hint(&sec.jellyfin), "ha": hint(&sec.ha)},
+        "secrets": {"tmdb": hint(&sec.tmdb), "plex": hint(&sec.plex), "jellyfin": hint(&sec.jellyfin), "ha": hint(&sec.ha), "qbittorrent": hint(&sec.qbittorrent)},
         "dossiers_introuvables": missing,
         "categories": ["film","serie","dessin_anime","telerealite","documentaire","spectacle"],
     })))
@@ -541,7 +589,7 @@ async fn api_settings_set(State(st): State<S>, Json(s): Json<SettingsIn>) -> R<V
     if let Some(f) = s.naming.formats() {
         naming::preview(&f).map_err(|e| bad(format!("format de nom invalide : {e}")))?;
     }
-    for (nom, u) in [("Plex", &s.plex_url), ("Jellyfin", &s.jellyfin_url), ("Home Assistant", &s.ha_url)] {
+    for (nom, u) in [("Plex", &s.plex_url), ("Jellyfin", &s.jellyfin_url), ("Home Assistant", &s.ha_url), ("qBittorrent", &s.qbittorrent_url)] {
         let u = u.trim();
         if !u.is_empty() && !(u.starts_with("http://") || u.starts_with("https://")) {
             return Err(bad(format!("adresse de {nom} invalide : elle doit commencer par http:// ou https://")));
@@ -559,6 +607,9 @@ async fn api_settings_set(State(st): State<S>, Json(s): Json<SettingsIn>) -> R<V
     cfg.integrations.jellyfin_url = s.jellyfin_url.trim().to_string();
     cfg.integrations.ha_url = s.ha_url.trim().to_string();
     cfg.integrations.ha_service = s.ha_service.trim().to_string();
+    cfg.integrations.qbittorrent_url = s.qbittorrent_url.trim().to_string();
+    cfg.integrations.qbittorrent_user = s.qbittorrent_user.trim().to_string();
+    cfg.integrations.qbittorrent_paths = parse_paths(&s.qbittorrent_paths).map_err(bad)?;
     if cfg.essai != s.essai {
         let msg = if s.essai { "Mode essai à blanc ACTIVÉ" } else { "Mode essai à blanc DÉSACTIVÉ : les rangements seront réels" };
         drop(cfg);
@@ -570,7 +621,7 @@ async fn api_settings_set(State(st): State<S>, Json(s): Json<SettingsIn>) -> R<V
     cfg.scan_interval_min = s.scan_interval_min;
     cfg.auto_range = s.auto_range;
     let mut sec = Secrets::load(&cfg.data_dir);
-    for (dst, src) in [(&mut sec.tmdb, &s.tmdb_key), (&mut sec.plex, &s.plex_token), (&mut sec.jellyfin, &s.jellyfin_key), (&mut sec.ha, &s.ha_token)] {
+    for (dst, src) in [(&mut sec.tmdb, &s.tmdb_key), (&mut sec.plex, &s.plex_token), (&mut sec.jellyfin, &s.jellyfin_key), (&mut sec.ha, &s.ha_token), (&mut sec.qbittorrent, &s.qbittorrent_password)] {
         if !src.trim().is_empty() {
             *dst = src.trim().to_string();
         }
@@ -589,6 +640,10 @@ async fn api_settings_set(State(st): State<S>, Json(s): Json<SettingsIn>) -> R<V
     if cfg.integrations.ha_url.trim_end_matches('/') != old_urls.ha_url.trim_end_matches('/') && s.ha_token.trim().is_empty() && !sec.ha.is_empty() {
         sec.ha.clear();
         effaces.push("Home Assistant");
+    }
+    if cfg.integrations.qbittorrent_url.trim_end_matches('/') != old_urls.qbittorrent_url.trim_end_matches('/') && s.qbittorrent_password.trim().is_empty() && !sec.qbittorrent.is_empty() {
+        sec.qbittorrent.clear();
+        effaces.push("qBittorrent");
     }
     sec.save(&cfg.data_dir).map_err(err500)?;
     cfg.save(&st.cfg_path).map_err(err500)?;
@@ -963,6 +1018,104 @@ async fn api_undo(State(st): State<S>, Json(req): Json<UndoReq>) -> R<Value> {
     tokio::task::spawn_blocking(move || exec::undo(&e2)).await.map_err(err500)?.map_err(|er| bad(er))?;
     st.history.set_status(&req.id, "annule", "annulé à la demande");
     st.log("info", format!("Annulé : « {} »", e.nom));
+    Ok(Json(json!({"ok": true})))
+}
+
+// ---------- Regroupement des dossiers de saison à la racine ----------
+
+async fn api_regroup(State(st): State<S>) -> R<Value> {
+    let (running, done, total, at, filtre, rapport) = {
+        let g = st.regroup.lock().unwrap();
+        (g.running, g.done, g.total, g.at, g.filtre.clone(), g.rapport.clone())
+    };
+    let essai = st.cfg.read().await.essai;
+    let groupes: Vec<Value> = rapport
+        .as_ref()
+        .map(|r| r.groupes.iter().map(|g| json!({ "groupe": g, "arbre": crate::regroup::arbre(g) })).collect())
+        .unwrap_or_default();
+    let ecartes = rapport.as_ref().map(|r| r.ecartes.clone()).unwrap_or_default();
+    let mut journal = st.regroup_journal.all();
+    journal.reverse();
+    Ok(Json(json!({
+        "en_cours": running, "fait": done, "total": total, "date": at, "filtre": filtre, "essai": essai,
+        "pret": rapport.is_some(), "groupes": groupes, "ecartes": ecartes, "journal": journal,
+    })))
+}
+
+#[derive(Deserialize)]
+struct RegroupScanReq {
+    #[serde(default)]
+    filtre: String,
+}
+
+async fn api_regroup_scan(State(st): State<S>, Json(req): Json<RegroupScanReq>) -> R<Value> {
+    let planner = st.planner.read().await.clone().ok_or_else(|| bad("la bibliothèque n'est pas encore lue : lancez d'abord une analyse"))?;
+    {
+        let mut g = st.regroup.lock().unwrap();
+        if g.running {
+            return Err(bad("une préparation est déjà en cours"));
+        }
+        *g = RegroupState { running: true, filtre: req.filtre.clone(), ..Default::default() };
+    }
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        let filtre = Some(req.filtre.as_str()).filter(|f| !f.trim().is_empty());
+        let st3 = st2.clone();
+        let rap = crate::regroup::plan(&planner, filtre, &move |n, t| {
+            let mut g = st3.regroup.lock().unwrap();
+            g.done = n;
+            g.total = t;
+        })
+        .await;
+        planner.tmdb.save_cache();
+        let (g, e) = (rap.groupes.len(), rap.ecartes.len());
+        let mut s = st2.regroup.lock().unwrap();
+        s.running = false;
+        s.at = now();
+        s.rapport = Some(rap);
+        drop(s);
+        st2.log("info", format!("Regroupement préparé (essai à blanc) : {g} série(s) à regrouper, {e} écartée(s)"));
+    });
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct RegroupApplyReq {
+    id: String,
+}
+
+async fn api_regroup_apply(State(st): State<S>, Json(req): Json<RegroupApplyReq>) -> R<Value> {
+    let cfg = st.cfg.read().await.clone();
+    if cfg.essai {
+        return Err(bad("en simulation, rien n'est déplacé : passez en mode Manuel"));
+    }
+    let groupe = {
+        let g = st.regroup.lock().unwrap();
+        g.rapport.as_ref().and_then(|r| r.groupes.iter().find(|x| x.id == req.id).cloned())
+    }
+    .ok_or_else(|| bad("série introuvable dans la préparation : relancez-la"))?;
+    let g2 = groupe.clone();
+    let st2 = st.clone();
+    let res = tokio::task::spawn_blocking(move || crate::regroup::appliquer(&g2, &st2.regroup_journal)).await.map_err(err500)?;
+    let trace = res.map_err(bad)?;
+    if let Some(r) = st.regroup.lock().unwrap().rapport.as_mut() {
+        r.groupes.retain(|x| x.id != groupe.id);
+    }
+    st.log("info", format!("Regroupé : « {} » ({} dossier(s) déplacé(s))", trace.titre, trace.paires.len()));
+    if let Some(root) = groupe.dossier.parent() {
+        let sec = Secrets::load(&cfg.data_dir);
+        for (ok, msg) in notify::refresh(&cfg, &sec, groupe.categorie, root).await {
+            st.log(if ok { "info" } else { "erreur" }, msg);
+        }
+    }
+    Ok(Json(json!({"ok": true, "trace": trace})))
+}
+
+async fn api_regroup_undo(State(st): State<S>, Json(req): Json<UndoReq>) -> R<Value> {
+    let st2 = st.clone();
+    let id = req.id.clone();
+    tokio::task::spawn_blocking(move || crate::regroup::annuler(&id, &st2.regroup_journal)).await.map_err(err500)?.map_err(bad)?;
+    st.log("info", "Regroupement annulé : les dossiers sont revenus à leur place");
     Ok(Json(json!({"ok": true})))
 }
 
