@@ -306,7 +306,7 @@ pub fn hide_ranged(cfg: &Config, hist: &[Entry], items: Vec<Item>) -> Vec<Item> 
         .into_iter()
         .filter(|it| {
             let masque = cfg.inputs.iter().find(|i| i.path == it.entree).map_or(false, |i| i.masquer_ranges);
-            let fait = |vers: Option<&PathBuf>| hist.iter().any(|e| e.statut == "fait" && e.nom == it.nom && e.vers.exists() && vers.map_or(true, |v| &e.vers == v));
+            let fait = |vers: Option<&PathBuf>| hist.iter().any(|e| e.statut == "fait" && e.nom == it.nom && e.vers.exists() && vers.map_or(true, |v| e.vers.starts_with(v)));
             // Doublon / Fait : l'appli sait que c'est déjà en bibliothèque. Ranger : un film posé à plat dans une destination
             // (ex. dessin animé) n'est pas toujours reconnu comme doublon ; on regarde alors si CE rangement est déjà fait.
             let range = match &it.decision {
@@ -1497,5 +1497,20 @@ mod tests_masquer {
         // même nom mais autre destination (autre bibliothèque) : reste proposé
         let ailleurs = t.path().join("film_recent/Jumpers.mkv");
         assert_eq!(hide_ranged(&cfg, &hist, vec![item("Jumpers.mkv", &arr, ranger(&ailleurs))]).len(), 1);
+    }
+
+    #[test]
+    fn une_serie_deja_rangee_n_est_plus_proposee_meme_si_l_analyse_a_croise_la_copie() {
+        let t = tempfile::tempdir().unwrap();
+        let arr = t.path().join("Torrents");
+        let show = t.path().join("series/Trinity (2026)");
+        let dossier = show.join("Trinity.S01");
+        std::fs::create_dir_all(&dossier).unwrap();
+        let mut cfg = default_config();
+        cfg.inputs = vec![crate::config::Input { path: arr.clone(), mode: "auto".into(), action: "copy".into(), settle_minutes: 5, masquer_ranges: true }];
+        // l'analyse a vu la copie à moitié faite : elle propose encore « ranger » vers le dossier de la série
+        let d = Decision::Ranger { vers: show.clone(), nouveau_dossier: false, renumerotation: None, renommages: vec![], fichiers: vec![] };
+        let hist = vec![entree("Trinity.S01", &dossier, "fait")];
+        assert!(hide_ranged(&cfg, &hist, vec![item("Trinity.S01", &arr, d)]).is_empty());
     }
 }

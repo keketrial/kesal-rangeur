@@ -1,5 +1,10 @@
 # Notes de version / Changelog
 
+## 0.1.11 — 07/12/2026
+
+**Correction**
+- **Une série déjà rangée ne revient plus dans la liste.** Si une analyse se terminait pendant la copie d'une série (ou d'un film), elle gardait une liste périmée et proposait de nouveau de ranger ce qui venait de l'être. L'élément est maintenant masqué dès que son rangement figure dans l'Historique et que la copie est bien dans la bibliothèque, même dans le dossier de sa série.
+
 ## 0.1.10 — 06/12/2026
 
 **Nouveauté : garder les fichiers sources sans les revoir**
