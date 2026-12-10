@@ -95,14 +95,23 @@ fn plain(e: reqwest::Error) -> String {
     e.without_url().to_string()
 }
 
-/// Se connecte et lit la liste des torrents.
-pub async fn fetch(url: &str, user: &str, pass: &str) -> Result<Vec<Torrent>, String> {
-    let base = url.trim().trim_end_matches('/').to_string();
-    let c = client();
+/// Session déjà ouverte (adresse + identifiant → cookie). qBittorrent ne garde qu'un nombre limité de sessions : en ouvrir
+/// une nouvelle à chaque analyse éjectait celle du navigateur de l'utilisateur, qui devait se reconnecter sans cesse.
+static SESSION: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+fn session_connue(cle: &str) -> Option<String> {
+    SESSION.lock().unwrap().as_ref().filter(|(k, _)| k == cle).map(|(_, sid)| sid.clone())
+}
+
+fn oublier_session() {
+    *SESSION.lock().unwrap() = None;
+}
+
+async fn ouvrir_session(c: &reqwest::Client, base: &str, user: &str, pass: &str) -> Result<String, String> {
     let body = format!("username={}&password={}", enc(user), enc(pass));
     let r = c
         .post(format!("{base}/api/v2/auth/login"))
-        .header("Referer", &base)
+        .header("Referer", base)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
         .send()
@@ -118,14 +127,36 @@ pub async fn fetch(url: &str, user: &str, pass: &str) -> Result<Vec<Torrent>, St
         .filter_map(|v| v.to_str().ok())
         .find_map(|v| v.split(';').next().filter(|c| is_session_cookie(c)).map(String::from));
     let text = r.text().await.unwrap_or_default();
-    let Some(sid) = sid else {
-        return Err(if text.trim() == "Fails." { "identifiant ou mot de passe qBittorrent refusé".into() } else { "qBittorrent n'a pas ouvert de session".into() });
-    };
-    let r = c.get(format!("{base}/api/v2/torrents/info")).header("Cookie", sid).header("Referer", &base).send().await.map_err(|e| format!("qBittorrent : {}", plain(e)))?;
-    if !r.status().is_success() {
-        return Err(format!("qBittorrent a répondu {}", r.status()));
+    sid.ok_or_else(|| if text.trim() == "Fails." { "identifiant ou mot de passe qBittorrent refusé".into() } else { "qBittorrent n'a pas ouvert de session".into() })
+}
+
+/// Lit la liste des torrents. La session ouverte est réutilisée ; on ne se reconnecte que si qBittorrent l'a perdue
+/// (redémarrage, expiration).
+pub async fn fetch(url: &str, user: &str, pass: &str) -> Result<Vec<Torrent>, String> {
+    let base = url.trim().trim_end_matches('/').to_string();
+    let c = client();
+    let cle = format!("{base}|{user}");
+    for essai in 0..2 {
+        let (sid, reutilisee) = match (essai, session_connue(&cle)) {
+            (0, Some(sid)) => (sid, true),
+            _ => {
+                let sid = ouvrir_session(&c, &base, user, pass).await?;
+                *SESSION.lock().unwrap() = Some((cle.clone(), sid.clone()));
+                (sid, false)
+            }
+        };
+        let r = c.get(format!("{base}/api/v2/torrents/info")).header("Cookie", &sid).header("Referer", &base).send().await.map_err(|e| format!("qBittorrent : {}", plain(e)))?;
+        if reutilisee && matches!(r.status().as_u16(), 401 | 403) {
+            oublier_session();
+            continue;
+        }
+        if !r.status().is_success() {
+            oublier_session();
+            return Err(format!("qBittorrent a répondu {}", r.status()));
+        }
+        return r.json::<Vec<Torrent>>().await.map_err(|e| format!("réponse de qBittorrent illisible : {}", plain(e)));
     }
-    r.json::<Vec<Torrent>>().await.map_err(|e| format!("réponse de qBittorrent illisible : {}", plain(e)))
+    Err("qBittorrent n'a pas ouvert de session".into())
 }
 
 /// Cookie de session : « SID=… » (qBittorrent 4) ou « QBT_SID_8085=… » (qBittorrent 5).

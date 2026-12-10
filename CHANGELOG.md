@@ -1,5 +1,25 @@
 # Notes de version / Changelog
 
+## 0.1.12 — 10/12/2026
+
+**Nouveauté : mettre de côté ce qu'on ne veut plus voir**
+- Bouton **« Ignorer »** sur chaque doublon, et **« Ignorer tous les doublons »** : l'élément disparaît de la liste et n'y revient plus aux analyses suivantes. Pratique pour des séries remises dans le dossier d'arrivée seulement pour être partagées (qBittorrent) alors qu'elles sont déjà dans la bibliothèque. Rien n'est déplacé, copié ni supprimé.
+- Nouvel onglet **« Mis de côté »** dans le Détail, avec « Remettre dans la liste » (la liste est gardée dans `ignores.json`).
+
+**Correction : épisodes arrivés au compte-gouttes**
+- Quand une série est rangée en dossiers de saison nommés comme la release (`Titre.S28.MULTi.1080p.WEB.H265-GROUPE/`), un épisode seul est maintenant rangé dans le dossier de sa saison, créé au même format si la saison est nouvelle (`Titre.S29.MULTi.1080p.WEB.H265-GROUPE/`), et les épisodes suivants le rejoignent. Avant, il était posé en vrac à la racine de la série.
+- Une série à créer dont le premier fichier est un épisode seul reçoit aussi un dossier de saison dans `Titre (Année)/`.
+- Un épisode déjà présent dans la bibliothèque est reconnu comme doublon même quand la fiche TMDB est incertaine.
+
+**Correction : regroupement et fiches choisies à la main**
+- Le regroupement des séries tient compte de la fiche TMDB choisie à la main pour une série, au lieu d'écarter le dossier pour « fiche incertaine ».
+
+**Correction : reconnexions à qBittorrent**
+- L'appli ouvrait une nouvelle session qBittorrent à chaque analyse, ce qui éjectait celle du navigateur (qBittorrent n'en garde qu'un nombre limité). Elle réutilise maintenant sa session et ne se reconnecte que si qBittorrent l'a perdue.
+
+**Correction**
+- Un élément rangé disparaît tout de suite de la liste (si « Ne plus afficher ce qui est déjà rangé » est cochée), sans attendre l'analyse suivante.
+
 ## 0.1.11 — 07/12/2026
 
 **Correction**

@@ -1,5 +1,6 @@
 mod config;
 mod exec;
+mod ignores;
 mod library;
 mod mcp;
 mod naming;

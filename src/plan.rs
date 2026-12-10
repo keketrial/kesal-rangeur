@@ -258,6 +258,50 @@ fn season_folder_for(show: &Path, season: u16) -> Option<PathBuf> {
     })
 }
 
+/// Nom du dossier de saison qu'on déduit du nom d'un épisode : « Show.S29E01.MULTi.1080p.WEB-GRP.mkv » →
+/// « Show.S29.MULTi.1080p.WEB-GRP » (comme les dossiers de saison déjà présents). `None` si ce n'est pas un épisode vidéo.
+fn season_folder_name(file: &str) -> Option<String> {
+    let path = Path::new(file);
+    if !path.extension().and_then(|x| x.to_str()).map_or(false, parser::is_video_ext) {
+        return None;
+    }
+    let stem = path.file_stem()?.to_string_lossy().to_string();
+    let re = regex::Regex::new(r"(?i)\b(S\d{1,3})(?:E\d{1,3})+(?:-E?\d{1,3})*").unwrap();
+    if !re.is_match(&stem) {
+        return None;
+    }
+    let out = re.replace(&stem, "$1").to_string();
+    (!out.is_empty() && out != stem).then_some(out)
+}
+
+/// Dossier de saison pour un épisode seul quand la série est rangée en dossiers « nom de release » : celui où se
+/// trouvent déjà les épisodes de cette saison, sinon un nouveau dossier déduit du nom de l'épisode. `None` si la série
+/// n'est pas rangée ainsi (épisodes en vrac : on ne change rien).
+fn episode_season_dir(show: &Path, season: u16, file: &str) -> Option<PathBuf> {
+    if let Some(d) = season_dir(show, season) {
+        if d.parent() == Some(show) {
+            return Some(d);
+        }
+    }
+    let par_saison = std::fs::read_dir(show).ok()?.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).any(|e| {
+        let r = parser::parse(&e.file_name().to_string_lossy());
+        !r.title.is_empty() && r.seasons.len() == 1
+    });
+    if !par_saison {
+        return None;
+    }
+    Some(show.join(season_folder_name(file)?))
+}
+
+/// Épisode seul dans un dossier de série à créer : « Série (Année)/Show.S03.GROUPE/Show.S03E01.GROUPE.mkv », pas en vrac
+/// à côté des futurs dossiers de saison. `None` pour tout le reste (dossier reçu, plusieurs saisons, renumérotation).
+fn episode_in_season_folder(show: &Path, source: &Path, seasons: &[u16], name: &str, sans_renumerotation: bool) -> Option<PathBuf> {
+    if !sans_renumerotation || !source.is_file() || seasons.len() != 1 {
+        return None;
+    }
+    Some(show.join(season_folder_name(name)?).join(name))
+}
+
 /// Où poser un élément dans une série existante quand on conserve les noms. Si la série est rangée par saisons,
 /// il va dans son dossier de saison, pas en vrac à côté des dossiers.
 fn series_target(show: &Path, seasons: &[u16], season_pack: bool, name: &str) -> PathBuf {
@@ -265,6 +309,14 @@ fn series_target(show: &Path, seasons: &[u16], season_pack: bool, name: &str) ->
         [s] => season_folder_for(show, *s),
         _ => None,
     };
+    // Un épisode seul dans une série dont les saisons sont des dossiers nommés comme la release
+    // (« Show.S28.MULTi.1080p…-GRP ») : il va avec les épisodes de sa saison, ou dans un dossier de saison créé au même
+    // format. Avant, il était posé en vrac à côté des dossiers de saison.
+    if let ([s], None, false) = (seasons, &by_season, season_pack) {
+        if let Some(dir) = episode_season_dir(show, *s, name) {
+            return dir.join(name);
+        }
+    }
     match by_season {
         // saison complète en dossier, saison encore absente : le dossier reçu devient le dossier de saison
         Some(dir) if season_pack && !dir.exists() => dir,
@@ -416,6 +468,11 @@ impl Planner {
             let _ = std::fs::create_dir_all(&self.cfg.data_dir);
             let _ = std::fs::write(&self.choices_path, t);
         }
+    }
+
+    /// Fiche déjà choisie à la main pour cette série (toutes saisons confondues), s'il y en a une.
+    pub fn series_choice(&self, rel: &Release) -> Option<Choice> {
+        self.choices.lock().unwrap().get(&series_key(rel)).cloned()
     }
 
     pub fn choices_count(&self) -> usize {
@@ -839,6 +896,16 @@ impl Planner {
                     if !rel.seasons.is_empty() && rel.episodes.is_empty() && rel.seasons.iter().all(|s| lib.seasons.contains(s)) {
                         return Decision::Doublon { existant: lib.path.clone(), raison: format!("saison(s) {:?} déjà présente(s)", rel.seasons) };
                     }
+                    // Un épisode seul : déjà là ? sinon dans le dossier de sa saison.
+                    if item.source.is_file() {
+                        if let [season] = rel.seasons.as_slice() {
+                            if !rel.episodes.is_empty() && rel.episodes.iter().all(|e| lib.episodes.contains(&(*season, *e))) {
+                                return Decision::Doublon { existant: lib.path.clone(), raison: "épisode déjà présent".into() };
+                            }
+                        }
+                        let vers = series_target(&lib.path, &rel.seasons, false, &item.nom);
+                        return Decision::Ranger { vers, nouveau_dossier: false, renumerotation: None, renommages: vec![], fichiers: vec![] };
+                    }
                     return Decision::Ranger { vers: lib.path.join(&item.nom), nouveau_dossier: false, renumerotation: None, renommages: vec![], fichiers: vec![] };
                 }
             }
@@ -932,7 +999,7 @@ impl Planner {
                         if let Some(fmt) = self.cfg.naming.formats() {
                             return self.name_series(item, c, &fmt, show, nouveau, renum, None, &props).await;
                         }
-                        return Decision::Ranger { vers: show.join(&final_name), nouveau_dossier: nouveau, renumerotation: renum, renommages, fichiers: vec![] };
+                        return Decision::Ranger { vers: episode_in_season_folder(&show, &item.source, &seasons, &final_name, renum.is_none()).unwrap_or_else(|| show.join(&final_name)), nouveau_dossier: nouveau, renumerotation: renum, renommages, fichiers: vec![] };
                     }
                 }
                 if let Some(fmt) = self.cfg.naming.formats() {
@@ -952,7 +1019,9 @@ impl Planner {
                     let folder = naming::render(&fmt.series_folder, &ctx).map(|v| v.join(" ")).unwrap_or(dir.clone());
                     return self.name_series(item, c, &fmt, dest_root.join(folder), true, renum, None, &props).await;
                 }
-                Decision::Ranger { vers: dest_root.join(dir).join(&final_name), nouveau_dossier: true, renumerotation: renum, renommages, fichiers: vec![] }
+                let show = dest_root.join(dir);
+                let vers = episode_in_season_folder(&show, &item.source, &seasons, &final_name, renum.is_none()).unwrap_or_else(|| show.join(&final_name));
+                Decision::Ranger { vers, nouveau_dossier: true, renumerotation: renum, renommages, fichiers: vec![] }
             }
         }
     }
@@ -1188,6 +1257,48 @@ mod tests {
         touch(&vrac.join("Vrac.S01E01.mkv"), "x");
         assert_eq!(series_target(&vrac, &[1], false, "Vrac.S01E02.mkv"), vrac.join("Vrac.S01E02.mkv"));
         assert_eq!(series_target(&show, &[1, 2], true, "Show.S01-S02"), show.join("Show.S01-S02"));
+    }
+
+    #[test]
+    fn episodes_au_compte_gouttes_vont_dans_un_dossier_de_saison_au_nom_de_release() {
+        let t = tempfile::tempdir().unwrap();
+        let show = t.path().join("south park");
+        touch(&show.join("South.Park.S28.MULTi.1080p.WEB.H265-TyHD/South.Park.S28E01.MULTi.1080p.WEB.H265-TyHD.mkv"), "x");
+        touch(&show.join("South.Park.S27.MULTi.1080p.WEB.H265-TyHD/South.Park.S27E01.MULTi.1080p.WEB.H265-TyHD.mkv"), "x");
+        let e1 = "South.Park.S29E01.MULTi.1080p.WEB.H265-GL0P.mkv";
+        let e2 = "South.Park.S29E02.MULTi.1080p.WEB.H265-GL0P.mkv";
+        let dossier = show.join("South.Park.S29.MULTi.1080p.WEB.H265-GL0P");
+        // saison absente : dossier créé au même format que les autres, le même pour tous les épisodes
+        assert_eq!(series_target(&show, &[29], false, e1), dossier.join(e1));
+        assert_eq!(series_target(&show, &[29], false, e2), dossier.join(e2));
+        // dès que le dossier a reçu un épisode, les suivants vont avec lui
+        touch(&dossier.join(e1), "x");
+        assert_eq!(series_target(&show, &[29], false, "South.Park.S29E03.MULTi.1080p.WEB.H265-GL0P.mkv"), dossier.join("South.Park.S29E03.MULTi.1080p.WEB.H265-GL0P.mkv"));
+        // une saison déjà présente garde son dossier (même si l'épisode a un autre groupe)
+        assert_eq!(series_target(&show, &[28], false, "South.Park.S28E02.MULTi.1080p.WEB.H265-AUTRE.mkv"), show.join("South.Park.S28.MULTi.1080p.WEB.H265-TyHD/South.Park.S28E02.MULTi.1080p.WEB.H265-AUTRE.mkv"));
+        // série en vrac : on ne change rien
+        let vrac = t.path().join("vrac");
+        touch(&vrac.join("Vrac.S01E01.mkv"), "x");
+        assert_eq!(series_target(&vrac, &[1], false, "Vrac.S01E02.mkv"), vrac.join("Vrac.S01E02.mkv"));
+        // nom du dossier déduit
+        assert_eq!(season_folder_name(e1).as_deref(), Some("South.Park.S29.MULTi.1080p.WEB.H265-GL0P"));
+        assert_eq!(season_folder_name("Show.S01E01E02.FRENCH.mkv").as_deref(), Some("Show.S01.FRENCH"));
+        assert_eq!(season_folder_name("Film.2020.1080p.mkv"), None);
+        assert_eq!(season_folder_name("Show.S01E01.nfo"), None);
+    }
+
+    #[test]
+    fn episode_seul_dans_une_serie_a_creer_va_dans_un_dossier_de_saison() {
+        let t = tempfile::tempdir().unwrap();
+        let show = t.path().join("series/Maxton Hall (2024)");
+        let f = t.path().join("arrivee/Show.S03E01.MULTi.VF2.1080p.WEB.H265-GL0P.mkv");
+        touch(&f, "x");
+        let n = "Show.S03E01.MULTi.VF2.1080p.WEB.H265-GL0P.mkv";
+        assert_eq!(episode_in_season_folder(&show, &f, &[3], n, true), Some(show.join("Show.S03.MULTi.VF2.1080p.WEB.H265-GL0P").join(n)));
+        // un dossier reçu, plusieurs saisons ou une renumérotation : pas touché
+        assert_eq!(episode_in_season_folder(&show, t.path(), &[3], "Show.S03.GRP", true), None);
+        assert_eq!(episode_in_season_folder(&show, &f, &[1, 2], n, true), None);
+        assert_eq!(episode_in_season_folder(&show, &f, &[3], n, false), None);
     }
 
     #[test]

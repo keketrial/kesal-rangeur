@@ -76,7 +76,19 @@ pub async fn plan(p: &Planner, filtre: Option<&str>, progres: &(dyn Fn(usize, us
             continue;
         }
         let rel = parser::parse(&e.name);
-        let cands = match p.tmdb.identify(&rel).await {
+        // Une fiche choisie à la main pour cette série passe avant la reconnaissance automatique.
+        let cands = match p.series_choice(&rel).filter(|c| c.media == tmdb::Media::Tv) {
+            Some(ch) => match p.tmdb.details(ch.media, ch.id).await {
+                Ok(mut c) => {
+                    c.sim = 1.0;
+                    c.score = 1.0;
+                    Ok(vec![c])
+                }
+                Err(er) => Err(er),
+            },
+            None => p.tmdb.identify(&rel).await,
+        };
+        let cands = match cands {
             Ok(c) => c,
             Err(er) => {
                 rap.ecartes.push(Ecarte { chemin: e.path, raison: format!("TMDB : {er}") });

@@ -51,6 +51,8 @@ pub struct AppState {
     pub scan: StdMutex<ScanState>,
     pub log: StdMutex<VecDeque<LogLine>>,
     pub history: History,
+    /// Éléments mis de côté (« ne plus proposer »).
+    pub ignores: crate::ignores::Ignores,
     /// Mot de passe facultatif (variable KESAL_PASSWORD) : protège toute l'interface.
     pub password: Option<String>,
     /// Essais de mot de passe ratés (par adresse) : blocage temporaire contre les devinettes.
@@ -115,6 +117,7 @@ pub async fn serve(cfg_path: PathBuf, bind: String) -> anyhow::Result<()> {
         scan: StdMutex::new(ScanState::default()),
         log: StdMutex::new(VecDeque::new()),
         history: History::load(&data_dir),
+        ignores: crate::ignores::Ignores::load(&data_dir),
         password: std::env::var("KESAL_PASSWORD").ok().filter(|p| !p.is_empty()),
         allowed_hosts: std::env::var("KESAL_ALLOWED_HOSTS").unwrap_or_default().split(',').map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty()).collect(),
         logins: StdMutex::new(LoginGuard::default()),
@@ -146,6 +149,9 @@ pub async fn serve(cfg_path: PathBuf, bind: String) -> anyhow::Result<()> {
         .route("/api/run", post(api_run))
         .route("/api/replace", post(api_replace))
         .route("/api/history", get(api_history))
+        .route("/api/ignores", get(api_ignores))
+        .route("/api/ignore", post(api_ignore))
+        .route("/api/unignore", post(api_unignore))
         .route("/api/undo", post(api_undo))
         .route("/api/regroup", get(api_regroup))
         .route("/api/regroup/scan", post(api_regroup_scan))
@@ -269,6 +275,7 @@ async fn run_scan(st: S) {
         Ok((planner, items)) => {
             let cfg_now = st.cfg.read().await.clone();
             let items = hide_ranged(&cfg_now, &st.history.all(), items);
+            let items = hide_ignored(&st.ignores, items);
             let n = items.len();
             *st.planner.write().await = Some(planner);
             *st.items.write().await = items;
@@ -317,6 +324,11 @@ pub fn hide_ranged(cfg: &Config, hist: &[Entry], items: Vec<Item>) -> Vec<Item> 
             !(masque && range)
         })
         .collect()
+}
+
+/// Retire de la liste ce que l'utilisateur a mis de côté.
+pub fn hide_ignored(ig: &crate::ignores::Ignores, items: Vec<Item>) -> Vec<Item> {
+    items.into_iter().filter(|it| !ig.contient(&it.nom, &it.entree)).collect()
 }
 
 async fn api_plan(State(st): State<S>) -> R<Value> {
@@ -976,7 +988,10 @@ async fn run_one(st: &S, it: &Item, test: bool) {
                 st.log("info", format!("Rangé : « {} » → {} ({} fichier(s), {})", it.nom, entry.vers.display(), entry.fichiers.len(), entry.fichiers.first().map(|f| f.methode.as_str()).unwrap_or("")));
                 st.history.add(entry);
                 let mut items = st.items.write().await;
-                if let Some(slot) = items.iter_mut().find(|x| x.nom == it.nom) {
+                if input.masquer_ranges && !test {
+                    // L'élément rangé disparaît tout de suite de la liste (il reste dans l'Historique).
+                    items.retain(|x| !(x.nom == it.nom && x.entree == it.entree));
+                } else if let Some(slot) = items.iter_mut().find(|x| x.nom == it.nom) {
                     slot.decision = Decision::Fait { vers: vers.clone() };
                 }
                 drop(items);
@@ -1028,6 +1043,58 @@ async fn api_history(State(st): State<S>) -> R<Value> {
     let mut v = st.history.all();
     v.reverse();
     Ok(Json(json!({ "entrees": v })))
+}
+
+async fn api_ignores(State(st): State<S>) -> R<Value> {
+    let mut v = st.ignores.all();
+    v.reverse();
+    Ok(Json(json!({ "ignores": v })))
+}
+
+#[derive(Deserialize)]
+struct IgnoreReq {
+    /// Noms des éléments à mettre de côté.
+    #[serde(default)]
+    noms: Vec<String>,
+    /// Met de côté tous les doublons actuellement affichés.
+    #[serde(default)]
+    tous_les_doublons: bool,
+}
+
+/// « Ne plus me proposer ça » : l'élément disparaît de la liste et n'y revient pas aux analyses suivantes.
+/// Rien n'est déplacé, copié ni supprimé.
+async fn api_ignore(State(st): State<S>, Json(req): Json<IgnoreReq>) -> R<Value> {
+    let mut items = st.items.write().await;
+    let cibles: Vec<(String, PathBuf)> = items
+        .iter()
+        .filter(|i| req.noms.contains(&i.nom) || (req.tous_les_doublons && matches!(i.decision, Decision::Doublon { .. })))
+        .map(|i| (i.nom.clone(), i.entree.clone()))
+        .collect();
+    if cibles.is_empty() {
+        return Err(bad("aucun élément à mettre de côté"));
+    }
+    for (nom, entree) in &cibles {
+        st.ignores.ajouter(nom, entree, now());
+    }
+    items.retain(|i| !cibles.iter().any(|(n, e)| *n == i.nom && *e == i.entree));
+    drop(items);
+    st.log("info", format!("{} élément(s) mis de côté (plus proposés)", cibles.len()));
+    Ok(Json(json!({"ok": true, "n": cibles.len()})))
+}
+
+#[derive(Deserialize)]
+struct UnignoreReq {
+    nom: String,
+    entree: PathBuf,
+}
+
+/// Annule la mise de côté ; l'élément revient à la prochaine analyse.
+async fn api_unignore(State(st): State<S>, Json(req): Json<UnignoreReq>) -> R<Value> {
+    if !st.ignores.retirer(&req.nom, &req.entree) {
+        return Err(bad("cet élément n'était pas mis de côté"));
+    }
+    st.log("info", format!("« {} » n'est plus mis de côté : il reviendra à la prochaine analyse", req.nom));
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize)]
@@ -1460,6 +1527,21 @@ mod tests_masquer {
     }
     fn entree(nom: &str, vers: &Path, statut: &str) -> Entry {
         Entry { id: "e".into(), t: 0, nom: nom.into(), titre: nom.into(), categorie: None, action: exec::Action::Copy, vers: vers.to_path_buf(), fichiers: vec![], dossiers_crees: vec![], taille_totale: 0, plan: false, remplaces: vec![], statut: statut.into(), motif: String::new() }
+    }
+
+    #[test]
+    fn ce_qui_est_mis_de_cote_n_est_plus_propose() {
+        let t = tempfile::tempdir().unwrap();
+        let arr = t.path().join("Torrents");
+        let ig = crate::ignores::Ignores::load(t.path());
+        ig.ajouter("Show.S01", &arr, 1);
+        let dbl = || Decision::Doublon { existant: t.path().to_path_buf(), raison: "déjà présent".into() };
+        let items = vec![item("Show.S01", &arr, dbl()), item("Autre.S01", &arr, dbl()), item("Show.S01", &t.path().join("ailleurs"), dbl())];
+        let reste: Vec<String> = hide_ignored(&ig, items).iter().map(|i| format!("{}@{}", i.nom, i.entree.file_name().unwrap().to_string_lossy())).collect();
+        assert_eq!(reste, vec!["Autre.S01@Torrents".to_string(), "Show.S01@ailleurs".to_string()], "seul le nom + dossier d'arrivée mis de côté disparaît");
+        // une fois remis, il revient
+        ig.retirer("Show.S01", &arr);
+        assert_eq!(hide_ignored(&ig, vec![item("Show.S01", &arr, dbl())]).len(), 1);
     }
 
     #[test]

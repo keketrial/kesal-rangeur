@@ -288,6 +288,7 @@ function itemCard(it, opts = {}) {
       <select data-dest="${esc(it.nom)}" data-id="${r.tmdb_id}" data-media="${r.media}" data-cur="${r.categorie}">${S.dests.map((c) => `<option value="${c}" ${c === r.categorie ? "selected" : ""}>${catName(c)}</option>`).join("")}</select></label>` : "";
   const actions = opts.noActions || d.decision === "fait" ? "" : `<div class="actions">
       <button class="btn small" data-fix="${esc(it.nom)}">Corriger la fiche…</button>${dest}
+      ${d.decision === "doublon" ? `<button class="btn small" data-ignore="${esc(it.nom)}" title="Ne plus proposer cet élément (il reste où il est, rien n'est déplacé ni supprimé). Utile pour ce qu'on remet dans le dossier d'arrivée seulement pour le partager.">Ignorer</button>` : ""}
       ${canRun ? (real ? `<button class="btn small primary" data-run="${esc(it.nom)}">Valider et ranger</button>` : `<button class="btn small" data-test="${esc(it.nom)}" title="Copie ce seul élément pour voir le résultat. L'original reste, annulable depuis l'Historique.">Essayer sur cet élément</button>`) : ""}</div>`;
   return `<div class="item">${poster(r && r.affiche)}<div class="body">
     <div class="orig mono">${esc(it.nom)}</div><div class="title">${title}</div>
@@ -340,20 +341,50 @@ async function vPlan(v) {
   if (!S.items.length) await loadPlan();
   const c = counts(); const order = ["ranger", "doublon", "a_trier", "attendre", "ignorer", ...(c.fait ? ["fait"] : [])];
   const real = S.status && !S.status.essai;
+  try { S.ignores = (await api("/api/ignores")).ignores || []; } catch (e) { S.ignores = S.ignores || []; }
+  const cote = S.ignores.length;
+  if (S.filter === "cote") return vAside(v, c, order, cote);
   const list = S.items.filter((i) => decisionOf(i) === S.filter && !S.pending.has(i.nom));
   v.innerHTML = `<h2>Détail ${helpBtn("attente")}</h2><p class="lead">Ce que l'appli ferait de chaque élément arrivé. Rien n'est exécuté.</p>
-    <div class="chips">${order.map((k) => `<button class="chip ${S.filter === k ? "on" : ""}" data-f="${k}">${k === "fait" ? "Rangés" : t("d_" + k)} (${c[k] || 0})</button>`).join("")}
-      ${real && S.filter === "ranger" && list.length ? `<button class="btn small primary" id="runAll" style="margin-left:auto">Tout ranger (${list.length})</button>` : ""}</div>
+    <div class="chips">${order.map((k) => `<button class="chip ${S.filter === k ? "on" : ""}" data-f="${k}">${k === "fait" ? "Rangés" : t("d_" + k)} (${c[k] || 0})</button>`).join("")}${cote ? `<button class="chip" data-f="cote">Mis de côté (${cote})</button>` : ""}
+      ${real && S.filter === "ranger" && list.length ? `<button class="btn small primary" id="runAll" style="margin-left:auto">Tout ranger (${list.length})</button>` : ""}
+      ${S.filter === "doublon" && list.length ? `<button class="btn small" id="ignAll" style="margin-left:auto" title="Ne plus proposer les doublons actuels. Rien n'est déplacé ni supprimé.">Ignorer tous les doublons (${list.length})</button>` : ""}</div>
     ${S.items.length === 0 ? `<div class="empty"><b>Rien à afficher</b>Lancez une analyse avec le bouton en haut à droite.</div>` :
       list.length === 0 ? `<div class="empty"><b>Aucun élément dans cette catégorie</b></div>` : list.map((i) => itemCard(i)).join("")}`;
   v.querySelectorAll("[data-f]").forEach((b) => b.addEventListener("click", () => { S.filter = b.dataset.f; vPlan(v); }));
-  bindFix(v); bindRun(v); bindTest(v); bindDest(v); bindReplace(v);
+  bindFix(v); bindRun(v); bindTest(v); bindDest(v); bindReplace(v); bindIgnore(v);
+  const ia = $("#ignAll");
+  if (ia) ia.onclick = async () => {
+    if (!confirm(`Ne plus proposer ces ${list.length} doublon(s) ?\n\nRien n'est déplacé, copié ni supprimé : ils disparaissent simplement de la liste, et vous pouvez les remettre depuis « Mis de côté ».`)) return;
+    ia.disabled = true;
+    try { await api("/api/ignore", { method: "POST", body: { tous_les_doublons: true } }); toast("Mis de côté"); await loadPlan(); invalidate("accueil", "plan"); await refreshStatus(); render(); } catch (e) { toast(e.message); ia.disabled = false; }
+  };
   const ra = $("#runAll");
   if (ra) ra.onclick = async () => {
     if (!confirm(`Ranger les ${list.length} élément(s) « À ranger » ? Chaque rangement pourra être annulé depuis l'Historique.`)) return;
     ra.disabled = true;
     try { await api("/api/run", { method: "POST", body: {} }); toast("Rangement lancé…"); setTimeout(async () => { await loadPlan(); invalidate("accueil", "plan", "trier", "historique"); await refreshStatus(); render(); }, 3000); } catch (e) { toast(e.message); ra.disabled = false; }
   };
+}
+
+// « Ignorer » : l'élément n'est plus proposé (il reste où il est).
+function bindIgnore(root) {
+  root.querySelectorAll("[data-ignore]").forEach((b) => b.addEventListener("click", async () => {
+    b.disabled = true;
+    try { await api("/api/ignore", { method: "POST", body: { noms: [b.dataset.ignore] } }); toast("Mis de côté : il ne sera plus proposé"); await loadPlan(); invalidate("accueil", "plan"); await refreshStatus(); render(); } catch (e) { toast(e.message); b.disabled = false; }
+  }));
+}
+// Liste de ce qui a été mis de côté, avec le moyen de le remettre.
+function vAside(v, c, order, cote) {
+  v.innerHTML = `<h2>Détail ${helpBtn("attente")}</h2><p class="lead">Éléments que vous avez demandé de ne plus proposer. Ils restent où ils sont, rien n'est touché.</p>
+    <div class="chips">${order.map((k) => `<button class="chip" data-f="${k}">${k === "fait" ? "Rangés" : t("d_" + k)} (${c[k] || 0})</button>`).join("")}<button class="chip on" data-f="cote">Mis de côté (${cote})</button></div>
+    ${S.ignores.map((i) => `<div class="item"><div class="body"><div class="orig mono">${esc(i.nom)}</div>
+      <div class="actions"><button class="btn small" data-unign="${esc(i.nom)}" data-entree="${esc(i.entree)}">Remettre dans la liste</button></div></div></div>`).join("")}`;
+  v.querySelectorAll("[data-f]").forEach((b) => b.addEventListener("click", () => { S.filter = b.dataset.f; vPlan(v); }));
+  v.querySelectorAll("[data-unign]").forEach((b) => b.addEventListener("click", async () => {
+    b.disabled = true;
+    try { await api("/api/unignore", { method: "POST", body: { nom: b.dataset.unign, entree: b.dataset.entree } }); toast("Il reviendra à la prochaine analyse"); S.ignores = S.ignores.filter((x) => !(x.nom === b.dataset.unign && x.entree === b.dataset.entree)); if (!S.ignores.length) S.filter = "doublon"; vPlan(v); } catch (e) { toast(e.message); b.disabled = false; }
+  }));
 }
 
 // ---------- À trier ----------
