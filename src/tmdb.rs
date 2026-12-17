@@ -193,6 +193,18 @@ impl Tmdb {
         })
     }
 
+    /// Autres titres connus d'une fiche (souvent le titre international ou anglais, celui des noms de release).
+    pub async fn alt_titles(&self, media: Media, id: u64) -> Vec<String> {
+        let (path, key) = match media {
+            Media::Movie => (format!("/movie/{id}/alternative_titles"), "titles"),
+            Media::Tv => (format!("/tv/{id}/alternative_titles"), "results"),
+        };
+        match self.get(&path, &[]).await {
+            Ok(v) => v[key].as_array().into_iter().flatten().filter_map(|t| t["title"].as_str()).map(String::from).collect(),
+            Err(_) => vec![],
+        }
+    }
+
     /// Vérifie que la clé fonctionne (ignore le cache).
     pub async fn test(&self) -> Result<()> {
         self.cache.lock().unwrap().entries.remove("/configuration");
@@ -246,6 +258,15 @@ impl Tmdb {
             }
         }
         score_candidates(rel, &mut cands);
+        // Aucune fiche ne ressemble assez au titre du fichier : la release porte souvent le titre anglais ou international,
+        // alors que TMDB affiche le titre français. On regarde alors les titres alternatifs des meilleures fiches.
+        if cands.first().map_or(false, |c| c.sim < 0.85) {
+            let mut alts: HashMap<u64, Vec<String>> = HashMap::new();
+            for c in cands.iter().take(6) {
+                alts.insert(c.id, self.alt_titles(c.media, c.id).await);
+            }
+            score_candidates_with(rel, &mut cands, &alts);
+        }
         cands.truncate(8);
         Ok(cands)
     }
@@ -269,10 +290,18 @@ pub fn query_variants(title: &str) -> Vec<String> {
 
 /// Calcule `sim` et `score` de chaque candidat et les trie, du meilleur au moins bon.
 pub fn score_candidates(rel: &Release, cands: &mut Vec<Candidate>) {
+    score_candidates_with(rel, cands, &HashMap::new());
+}
+
+/// Comme `score_candidates`, en tenant compte des titres alternatifs connus de chaque fiche (par identifiant).
+pub fn score_candidates_with(rel: &Release, cands: &mut Vec<Candidate>, alts: &HashMap<u64, Vec<String>>) {
     let query = rel.title.clone();
     let qkey = norm::key(&query);
     for c in cands.iter_mut() {
         c.sim = norm::similarity(&query, &c.title).max(norm::similarity(&query, &c.original_title));
+        for alt in alts.get(&c.id).into_iter().flatten() {
+            c.sim = c.sim.max(norm::similarity(&query, alt));
+        }
         let adj = match (rel.year, c.year) {
             (Some(a), Some(b)) => match a.abs_diff(b) {
                 0 => 0.10,
@@ -303,7 +332,9 @@ pub fn is_confident(c: &[Candidate]) -> bool {
         [a, b, ..] => {
             // net par l'écart de score, ou parce qu'il est de loin le plus populaire (fiche jumelle vide, etc.)
             let clear_gap = a.score - b.score >= 0.08;
-            let far_more_popular = a.popularity >= 10.0 && a.popularity >= 5.0 * b.popularity && a.sim + 0.02 >= b.sim;
+            // (ou, pour une fiche peu populaire, parce que l'autre est quasi inconnue : 20 fois moins)
+            let far_more_popular = ((a.popularity >= 10.0 && a.popularity >= 5.0 * b.popularity) || (a.popularity >= 1.0 && a.popularity >= 20.0 * b.popularity))
+                && a.sim + 0.02 >= b.sim;
             a.sim >= 0.85 && (clear_gap || far_more_popular)
         }
     }
@@ -349,6 +380,29 @@ mod tests {
         let mut c = vec![cand(1, "The Body", 2026, 0.3), cand(2, "The Body", 2026, 188.0)];
         score_candidates(&rel, &mut c);
         assert_eq!(c[0].id, 2);
+        assert!(is_confident(&c));
+    }
+
+    #[test]
+    fn film_connu_contre_fiche_quasi_inconnue_de_meme_annee() {
+        // « The Guardian 2006 » : deux films de 2006 au même titre, l'un est 70 fois plus populaire que l'autre
+        let rel = parse("The Guardian 2006 MULTi VF2 1080p BluRay AC3 x265-Winks.mkv");
+        let mut c = vec![cand(642075, "The Guardian", 2006, 0.08), cand(4643, "The Guardian", 2006, 5.4)];
+        score_candidates(&rel, &mut c);
+        assert_eq!(c[0].id, 4643);
+        assert!(is_confident(&c));
+    }
+
+    #[test]
+    fn titre_alternatif_international() {
+        // la release dit « Grifters », TMDB affiche « Nous, les arnaqueurs » (titre d'origine « Rauls »)
+        let rel = parse("Grifters.S01.MULTi.AD.1080p.NF.WEB.AV1-BYOR");
+        let mut c = vec![cand(336108, "Nous, les arnaqueurs", 2026, 55.0), cand(70902, "Мошенники", 2006, 3.0)];
+        score_candidates(&rel, &mut c);
+        assert!(!is_confident(&c));
+        let alts = HashMap::from([(336108u64, vec!["Grifters".to_string()])]);
+        score_candidates_with(&rel, &mut c, &alts);
+        assert_eq!(c[0].id, 336108);
         assert!(is_confident(&c));
     }
 

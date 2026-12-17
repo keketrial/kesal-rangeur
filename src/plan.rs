@@ -258,20 +258,56 @@ fn season_folder_for(show: &Path, season: u16) -> Option<PathBuf> {
     })
 }
 
-/// Nom du dossier de saison qu'on déduit du nom d'un épisode : « Show.S29E01.MULTi.1080p.WEB-GRP.mkv » →
-/// « Show.S29.MULTi.1080p.WEB-GRP » (comme les dossiers de saison déjà présents). `None` si ce n'est pas un épisode vidéo.
+/// Mot qui marque le début des étiquettes techniques d'une release (langue, définition, source…) : tout ce qui
+/// précède, entre le numéro d'épisode et ce mot, est le titre de l'épisode.
+fn est_etiquette(mot: &str) -> bool {
+    let re = regex::Regex::new(r"(?i)^(multi|multi\.?vf[fi2]?|french|truefrench|vff|vfi|vf2|vf|vof|vostfr|vo|\d{3,4}[pi]|web|webrip|web-dl|webdl|bluray|hdtv|hdrip|dvdrip|amzn|nf|dsnp|atvp|hmax|ad)$").unwrap();
+    re.is_match(mot)
+}
+
+/// Nom de dossier de saison déduit d'un nom d'épisode, sans extension : « Show.S29E01.Titre.MULTi.1080p.WEB-GRP » →
+/// « Show.S29.MULTi.1080p.WEB-GRP » (le titre de l'épisode et les marques REPACK/FiNAL ne vont pas dans le dossier).
+fn season_folder_stem(stem: &str) -> Option<String> {
+    let re = regex::Regex::new(r"(?i)\b(S\d{1,3})(?:E\d{1,3})+(?:-E?\d{1,3})*").unwrap();
+    let m = re.find(stem)?;
+    let (avant, saison) = (&stem[..m.start()], re.replace(m.as_str(), "$1").to_string());
+    let reste = &stem[m.end()..];
+    let mots: Vec<&str> = reste.split('.').collect();
+    // on saute le titre de l'épisode jusqu'à la première étiquette technique ; s'il n'y en a pas, on garde tout
+    let debut = mots.iter().position(|w| est_etiquette(w));
+    let reste = match debut {
+        Some(i) => mots[i..].join("."),
+        None => reste.trim_start_matches('.').to_string(),
+    };
+    let out = if reste.is_empty() { format!("{avant}{saison}") } else { format!("{avant}{saison}.{reste}") };
+    (!out.is_empty() && out != stem).then_some(out)
+}
+
+/// Nom du dossier de saison qu'on déduit du nom d'un fichier épisode (vidéo). `None` si ce n'est pas un épisode vidéo.
 fn season_folder_name(file: &str) -> Option<String> {
     let path = Path::new(file);
     if !path.extension().and_then(|x| x.to_str()).map_or(false, parser::is_video_ext) {
         return None;
     }
-    let stem = path.file_stem()?.to_string_lossy().to_string();
-    let re = regex::Regex::new(r"(?i)\b(S\d{1,3})(?:E\d{1,3})+(?:-E?\d{1,3})*").unwrap();
-    if !re.is_match(&stem) {
-        return None;
+    season_folder_stem(&path.file_stem()?.to_string_lossy())
+}
+
+/// Dossiers de saison déjà décidés pour une série qui n'en a pas encore (série, saison) : tous les épisodes d'une même
+/// saison reçus ensemble, de groupes différents, vont dans le même dossier — celui du premier vu.
+static NOUVEAUX_DOSSIERS: Mutex<Option<HashMap<(PathBuf, u16), String>>> = Mutex::new(None);
+
+fn dossier_de_saison_a_creer(show: &Path, season: u16, nom: &str) -> Option<PathBuf> {
+    let mut g = NOUVEAUX_DOSSIERS.lock().unwrap();
+    let map = g.get_or_insert_with(HashMap::new);
+    if let Some(n) = map.get(&(show.to_path_buf(), season)) {
+        return Some(show.join(n));
     }
-    let out = re.replace(&stem, "$1").to_string();
-    (!out.is_empty() && out != stem).then_some(out)
+    let n = season_folder_stem(&Path::new(nom).file_stem().map(|x| x.to_string_lossy().to_string()).filter(|_| Path::new(nom).extension().and_then(|x| x.to_str()).map_or(false, parser::is_video_ext)).unwrap_or_else(|| nom.to_string()))?;
+    if map.len() > 2000 {
+        map.clear();
+    }
+    map.insert((show.to_path_buf(), season), n.clone());
+    Some(show.join(n))
 }
 
 /// Dossier de saison pour un épisode seul quand la série est rangée en dossiers « nom de release » : celui où se
@@ -290,7 +326,7 @@ fn episode_season_dir(show: &Path, season: u16, file: &str) -> Option<PathBuf> {
     if !par_saison {
         return None;
     }
-    Some(show.join(season_folder_name(file)?))
+    dossier_de_saison_a_creer(show, season, file)
 }
 
 /// Épisode seul dans un dossier de série à créer : « Série (Année)/Show.S03.GROUPE/Show.S03E01.GROUPE.mkv », pas en vrac
@@ -299,7 +335,7 @@ fn episode_in_season_folder(show: &Path, source: &Path, seasons: &[u16], name: &
     if !sans_renumerotation || !source.is_file() || seasons.len() != 1 {
         return None;
     }
-    Some(show.join(season_folder_name(name)?).join(name))
+    Some(dossier_de_saison_a_creer(show, seasons[0], name)?.join(name))
 }
 
 /// Où poser un élément dans une série existante quand on conserve les noms. Si la série est rangée par saisons,
@@ -826,6 +862,36 @@ impl Planner {
         Some(Decision::Ranger { vers: lib.path.clone(), nouveau_dossier: false, renumerotation: None, renommages: vec![], fichiers: out })
     }
 
+    /// Épisode reçu dans son propre dossier (« Show.S04E01.MULTi…-GRP/ » avec la vidéo et son .nfo) : ses fichiers vont
+    /// directement dans le dossier de la saison (celui qui existe, sinon un nouveau dossier propre « Show.S04.… »),
+    /// pas dans un dossier d'épisode posé à côté des saisons. `None` : on garde le comportement d'avant.
+    fn episode_dir_decision(&self, item: &Item, show: &Path, seasons: &[u16], renum: bool) -> Option<Decision> {
+        if renum || !item.source.is_dir() || item.release.episodes.is_empty() || seasons.len() != 1 || self.cfg.naming.formats().is_some() {
+            return None;
+        }
+        let s = seasons[0];
+        let dir = if show.exists() {
+            existing_season_folder(show, s)
+                .or_else(|| season_dir(show, s).filter(|d| d.parent() == Some(show)))
+                .or_else(|| season_folder_for(show, s))
+                .or_else(|| episode_season_dir(show, s, &item.nom))
+        } else {
+            dossier_de_saison_a_creer(show, s, &item.nom)
+        }?;
+        let files = tokio::task::block_in_place(|| list_files(&item.source));
+        if !files.iter().any(|(p, _)| p.extension().and_then(|x| x.to_str()).map_or(false, parser::is_video_ext)) {
+            return None;
+        }
+        let fichiers: Vec<Placement> = files.iter().filter_map(|(rel, _)| Some(Placement { src: abs_src(&item.source, rel), dst: dir.join(rel.file_name()?) })).collect();
+        if fichiers.is_empty() || fichiers.iter().all(|f| f.dst.exists()) {
+            return None;
+        }
+        if let Some(f) = fichiers.iter().find(|f| f.dst.exists()) {
+            return Some(Decision::ATrier { raison: format!("un fichier existe déjà : {}", f.dst.display()), propositions: vec![] });
+        }
+        Some(Decision::Ranger { vers: dir, nouveau_dossier: false, renumerotation: None, renommages: vec![], fichiers })
+    }
+
     async fn decide(&self, item: &mut Item, input: &Input) -> Decision {
         let rel = item.release.clone();
         if rel.title.is_empty() {
@@ -897,12 +963,15 @@ impl Planner {
                         return Decision::Doublon { existant: lib.path.clone(), raison: format!("saison(s) {:?} déjà présente(s)", rel.seasons) };
                     }
                     // Un épisode seul : déjà là ? sinon dans le dossier de sa saison.
-                    if item.source.is_file() {
-                        if let [season] = rel.seasons.as_slice() {
-                            if !rel.episodes.is_empty() && rel.episodes.iter().all(|e| lib.episodes.contains(&(*season, *e))) {
-                                return Decision::Doublon { existant: lib.path.clone(), raison: "épisode déjà présent".into() };
-                            }
+                    if let [season] = rel.seasons.as_slice() {
+                        if !rel.episodes.is_empty() && rel.episodes.iter().all(|e| lib.episodes.contains(&(*season, *e))) {
+                            return Decision::Doublon { existant: lib.path.clone(), raison: "épisode déjà présent".into() };
                         }
+                    }
+                    if let Some(d) = self.episode_dir_decision(item, &lib.path, &rel.seasons, false) {
+                        return d;
+                    }
+                    if item.source.is_file() {
                         let vers = series_target(&lib.path, &rel.seasons, false, &item.nom);
                         return Decision::Ranger { vers, nouveau_dossier: false, renumerotation: None, renommages: vec![], fichiers: vec![] };
                     }
@@ -999,11 +1068,17 @@ impl Planner {
                         if let Some(fmt) = self.cfg.naming.formats() {
                             return self.name_series(item, c, &fmt, show, nouveau, renum, None, &props).await;
                         }
+                        if let Some(d) = self.episode_dir_decision(item, &show, &seasons, renum.is_some()) {
+                            return d;
+                        }
                         return Decision::Ranger { vers: episode_in_season_folder(&show, &item.source, &seasons, &final_name, renum.is_none()).unwrap_or_else(|| show.join(&final_name)), nouveau_dossier: nouveau, renumerotation: renum, renommages, fichiers: vec![] };
                     }
                 }
                 if let Some(fmt) = self.cfg.naming.formats() {
                     return self.name_series(item, c, &fmt, lib.path.clone(), false, renum, Some(naming::detect_season_style(&lib.path)).flatten(), &props).await;
+                }
+                if let Some(d) = self.episode_dir_decision(item, &lib.path, &seasons, renum.is_some()) {
+                    return d;
                 }
                 let vers = series_target(&lib.path, &seasons, rel.episodes.is_empty() && item.source.is_dir(), &final_name);
                 Decision::Ranger { vers, nouveau_dossier: false, renumerotation: renum, renommages, fichiers: vec![] }
@@ -1020,6 +1095,9 @@ impl Planner {
                     return self.name_series(item, c, &fmt, dest_root.join(folder), true, renum, None, &props).await;
                 }
                 let show = dest_root.join(dir);
+                if let Some(d) = self.episode_dir_decision(item, &show, &seasons, renum.is_some()) {
+                    return d;
+                }
                 let vers = episode_in_season_folder(&show, &item.source, &seasons, &final_name, renum.is_none()).unwrap_or_else(|| show.join(&final_name));
                 Decision::Ranger { vers, nouveau_dossier: true, renumerotation: renum, renommages, fichiers: vec![] }
             }
@@ -1455,5 +1533,27 @@ mod tests {
         assert_eq!(crate::library::scan_series(&t.path().join("series")).unwrap().len(), 1);
         crate::exec::undo(&e).unwrap();
         assert_eq!(photo(t.path()), avant);
+    }
+
+    #[test]
+    fn dossier_de_saison_sans_titre_d_episode() {
+        assert_eq!(season_folder_stem("Tulsa.King.S04E01.MULTi.1080p.WEBRip.AAC5.1.AV1-R3MiX").as_deref(), Some("Tulsa.King.S04.MULTi.1080p.WEBRip.AAC5.1.AV1-R3MiX"));
+        assert_eq!(season_folder_stem("Tulsa.King.S04E06.Le.Racket.Club.MULTi.1080p.AMZN.WEB.AV1-BYOR").as_deref(), Some("Tulsa.King.S04.MULTi.1080p.AMZN.WEB.AV1-BYOR"));
+        assert_eq!(season_folder_stem("Tulsa.King.S04E09.REPACK.Nerfs.en.acier.MULTi.1080p.AMZN.WEB.AV1-BYOR").as_deref(), Some("Tulsa.King.S04.MULTi.1080p.AMZN.WEB.AV1-BYOR"));
+        assert_eq!(season_folder_stem("South.Park.S29E01.MULTi.1080p.WEB.H265-GL0P").as_deref(), Some("South.Park.S29.MULTi.1080p.WEB.H265-GL0P"));
+        assert_eq!(season_folder_name("Tulsa.King.S04E06.Le.Racket.Club.MULTi.1080p.AMZN.WEB.AV1-BYOR.mkv").as_deref(), Some("Tulsa.King.S04.MULTi.1080p.AMZN.WEB.AV1-BYOR"));
+        assert_eq!(season_folder_stem("Pas.un.episode.MULTi.1080p"), None);
+    }
+
+    #[test]
+    fn episodes_de_groupes_differents_dans_le_meme_dossier_de_saison() {
+        let t = tempfile::tempdir().unwrap();
+        let show = t.path().join("tulsa king");
+        std::fs::create_dir_all(show.join("Tulsa.King.S03.MULTi.1080p.WEB.H265-TyHD")).unwrap();
+        std::fs::write(show.join("Tulsa.King.S03.MULTi.1080p.WEB.H265-TyHD/Tulsa.King.S03E01.MULTi.1080p.WEB.H265-TyHD.mkv"), b"x").unwrap();
+        let a = series_target(&show, &[4], false, "Tulsa.King.S04E01.MULTi.1080p.WEBRip.AAC5.1.AV1-R3MiX.mkv");
+        let b = series_target(&show, &[4], false, "Tulsa.King.S04E06.Le.Racket.Club.MULTi.1080p.AMZN.WEB.AV1-BYOR.mkv");
+        assert_eq!(a.parent(), b.parent());
+        assert_eq!(a.parent().unwrap(), show.join("Tulsa.King.S04.MULTi.1080p.WEBRip.AAC5.1.AV1-R3MiX"));
     }
 }

@@ -1,5 +1,15 @@
 # Notes de version / Changelog
 
+## 0.1.13 — 17/12/2026
+
+**Correction : épisodes d'une saison en cours rangés dans un seul dossier de saison propre**
+- Des épisodes arrivés chacun dans leur propre dossier (`Titre.S04E01.Titre.de.l.episode.MULTi.1080p…-GROUPE/`) ou en fichiers seuls sont maintenant rangés **ensemble dans un seul dossier de saison** (`Titre.S04.MULTi.1080p…-GROUPE/`), au lieu d'être posés en vrac à côté des autres saisons. La vidéo et le `.nfo` vont directement dans ce dossier, sans sous-dossier par épisode.
+- Le titre de l'épisode (et `REPACK`) n'apparaît plus dans le nom du dossier de saison. Si les épisodes viennent de groupes différents, le nom du premier épisode vu est gardé pour toute la saison.
+
+**Amélioration : reconnaissance des titres**
+- Les **titres alternatifs TMDB** (titres internationaux, titres de sortie dans d'autres pays) sont maintenant comparés quand le titre principal ne suffit pas : un film ou une série dont le nom de fichier porte son titre anglais ou original est reconnu avec son année.
+- À année égale, une fiche **nettement plus populaire** l'emporte sur une fiche presque inconnue du même nom, au lieu de laisser l'élément dans « À trier ».
+
 ## 0.1.12 — 10/12/2026
 
 **Nouveauté : mettre de côté ce qu'on ne veut plus voir**
